@@ -28,7 +28,7 @@ By default fleece renders Electric Sheep's standard frame, 800x592, and scales i
 
 ## Videos
 
-Each picture opens its video in Google Drive's player. All 23 are in [one Drive folder](https://drive.google.com/drive/folders/1x27nHd_QSMpPuzrSOHq7Nw5AajnYotQr), and the [Flock](https://experiments.galedra.org/flock/) page plays them in place and lists every sheep in each (each file's metadata lists them too).
+Each picture opens its video in Google Drive's player. All 23 are in [one Drive folder](https://drive.google.com/drive/folders/1x27nHd_QSMpPuzrSOHq7Nw5AajnYotQr), and the page at [fleece.hoult.co](https://fleece.hoult.co/) plays them in place and lists every sheep in each (each file's metadata lists them too).
 
 The one-minute videos are 1080p at 30 fps with stereo sound, made with `--video` and `--music`: one piece of fleece's music (the genre and seed under each), composed first, and the show following it, every frame at 2,000 samples a pixel. Each piece winds down to its ending as the picture fades out. [Ten minutes of the show](https://drive.google.com/file/d/1vLBH4VHJcQslgLdFYgJigdtVDVO1Qebe/view), the one the clip at the top comes from, has no music.
 
