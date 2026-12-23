@@ -114,6 +114,11 @@ pub struct Opts {
     samples: Option<String>,
     /// --no-samples: the music all synthesiser
     no_samples: bool,
+    /// the music's volume (--volume), how much of the machine to take
+    /// (--load-level: 0 full, 1 half, 2 light), the interface kept up (--stay)
+    volume: f32,
+    load_level: u8,
+    stay: bool,
 }
 
 /// Electric Sheep's frame sizes: the standard flock and the HD (gold) one.
@@ -151,7 +156,46 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
+/// The command line. The window starts from the settings it was left with:
+/// they are arguments too, before the ones given, which so win.
 fn parse() -> Opts {
+    let given: Vec<String> = std::env::args().skip(1).collect();
+    let o = parse_args(given.clone());
+    if o.mode != Mode::Window || o.fresh {
+        return o;
+    }
+    let saved = std::fs::read_to_string(settings_path()).unwrap_or_default();
+    parse_args(sane_settings(&saved).into_iter().chain(given).collect())
+}
+
+/// Where the window keeps its settings between runs.
+pub fn settings_path() -> String {
+    flock_path().replace("flock.flam3", "settings.txt")
+}
+
+/// The settings file's lines (`--flag value`) that are what the window
+/// writes; anything else is left out rather than refused.
+fn sane_settings(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for l in text.lines() {
+        let Some((flag, v)) = l.trim().split_once(' ') else { continue };
+        let number = |max: u32| v.parse::<u32>().is_ok_and(|n| n <= max);
+        let ok = match flag {
+            "--glow" => number(3),
+            "--trails" | "--tilt" => number(2),
+            "--volume" => number(100),
+            "--load-level" => matches!(v, "full" | "half" | "light"),
+            "--levels" | "--drift" | "--hue" | "--wobble" | "--backdrop" | "--stay" | "--credit" => matches!(v, "on" | "off"),
+            _ => false,
+        };
+        if ok {
+            out.extend([flag.to_string(), v.to_string()]);
+        }
+    }
+    out
+}
+
+fn parse_args(args: Vec<String>) -> Opts {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut o = Opts {
         mode: Mode::Window,
@@ -192,12 +236,14 @@ fn parse() -> Opts {
         music: None,
         samples: None,
         no_samples: false,
+        volume: 1.0,
+        load_level: 0,
+        stay: false,
     };
     let mut seconds: Option<f64> = None;
     // the render size: Electric Sheep's unless a size or scale says otherwise
     let mut render: Option<Option<(u32, u32)>> = None;
     let mut quality_given = false;
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     // a size asked for is rendered at that size; otherwise at most 1080 lines
     let mut sized = false;
@@ -280,6 +326,23 @@ fn parse() -> Opts {
                 o.load.push(args.get(i).cloned().unwrap_or_else(|| usage()));
             }
             "--no-hud" => o.hud = false,
+            "--volume" => {
+                i += 1;
+                o.volume = (num(i) as f32 / 100.0).clamp(0.0, 1.0);
+            }
+            "--load-level" => {
+                i += 1;
+                o.load_level = match args.get(i).map(|s| s.as_str()) {
+                    Some("full") => 0,
+                    Some("half") => 1,
+                    Some("light") => 2,
+                    _ => usage(),
+                };
+            }
+            "--stay" => {
+                i += 1;
+                o.stay = args.get(i).is_some_and(|s| s == "on");
+            }
             "--scale" => {
                 i += 1;
                 o.scale = (num(i) as f32).clamp(0.1, 2.0);
@@ -1114,6 +1177,22 @@ fn tastefit(o: &Opts) {
     println!("std: [{}],", f(&std));
     println!("w: [{}],", f(&w.iter().map(|&x| x as f32).collect::<Vec<_>>()));
     println!("bias: {b:.4}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_are_arguments_and_only_ours() {
+        let text = "--glow 3\n--volume 40\n--load-level light\n--drift off\n--video /tmp/x.mp4\n--glow 9\nrubbish\n--levels maybe\n";
+        let args = sane_settings(text);
+        assert_eq!(args, ["--glow", "3", "--volume", "40", "--load-level", "light", "--drift", "off"]);
+        let o = parse_args(args.iter().map(|s| s.to_string()).chain(["--glow".to_string(), "1".to_string()]).collect());
+        // what is given wins over what was saved
+        assert_eq!((o.fx.glow, o.fx.drift, o.load_level), (1, false, 2));
+        assert!((o.volume - 0.4).abs() < 1e-6 && o.mode == Mode::Window);
+    }
 }
 
 fn main() {

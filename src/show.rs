@@ -276,6 +276,25 @@ impl Show {
         started
     }
 
+    /// Morphs to history entry `i`. False during an edge, or if there is none.
+    pub fn go_to(&mut self, i: usize) -> bool {
+        if matches!(self.phase, Phase::Edge { .. }) || i >= self.history.len() {
+            return false;
+        }
+        if i != self.pos {
+            let n = self.history[i].clone();
+            self.begin_edge(n, Some(i));
+            self.seg = 0.0;
+        }
+        true
+    }
+
+    /// The last `n` sheep of the history, oldest first: place in it, id, name.
+    pub fn recent(&self, n: usize) -> Vec<(usize, u32, &str)> {
+        let from = self.history.len().saturating_sub(n);
+        self.history.iter().enumerate().skip(from).map(|(i, s)| (i, s.id, s.genome.name.as_str())).collect()
+    }
+
     /// Where the show is in its history: (1-based position, length).
     pub fn place(&self) -> (usize, usize) {
         (self.pos + 1, self.history.len())

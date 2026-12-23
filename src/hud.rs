@@ -304,9 +304,21 @@ impl Item {
     }
 }
 
+/// Buttons without a key of their own, as private characters: a genre (0:
+/// none) for the music and for its drummer, a sheep of the history, the volume.
+pub const GENRE: u32 = 0xE000;
+pub const DRUMMER: u32 = 0xE100;
+pub const SHEEP: u32 = 0xE200;
+pub const VOLUME: char = '\u{E800}';
+pub fn button_code(base: u32, i: usize) -> char {
+    char::from_u32(base + i as u32).unwrap_or(' ')
+}
+
 /// The key a control stands for, as its tooltip names it.
 pub fn key_name(action: char) -> String {
     match action {
+        VOLUME => "[ ]".into(),
+        c if (GENRE..VOLUME as u32).contains(&(c as u32)) => String::new(),
         '<' => "Left".into(),
         '>' => "Right or Space".into(),
         '^' => "Up".into(),
@@ -400,6 +412,90 @@ pub fn controls(rows: &[(&str, Vec<Item>)], u: f32, max_w: f32, hover: Option<ch
     c
 }
 
+/// A picture in RGB8 for the strip.
+pub struct Thumb {
+    pub w: usize,
+    pub h: usize,
+    pub rgb: Vec<u8>,
+}
+
+impl Thumb {
+    /// `rgb` (`w` x `h`) averaged down to at most `to` pixels wide.
+    pub fn shrink(rgb: &[u8], w: usize, h: usize, to: usize) -> Thumb {
+        let tw = to.min(w).max(1);
+        let th = (h * tw / w.max(1)).max(1);
+        let mut out = Vec::with_capacity(tw * th * 3);
+        for y in 0..th {
+            let (y0, y1) = (y * h / th, ((y + 1) * h / th).max(y * h / th + 1));
+            for x in 0..tw {
+                let (x0, x1) = (x * w / tw, ((x + 1) * w / tw).max(x * w / tw + 1));
+                let mut s = [0usize; 3];
+                for sy in y0..y1 {
+                    for px in rgb[(sy * w + x0) * 3..(sy * w + x1) * 3].chunks_exact(3) {
+                        for k in 0..3 {
+                            s[k] += px[k] as usize;
+                        }
+                    }
+                }
+                out.extend(s.map(|v| (v / ((y1 - y0) * (x1 - x0))) as u8));
+            }
+        }
+        Thumb { w: tw, h: th, rgb: out }
+    }
+
+    /// The colour at (`x`, `y`) of 0 to 1, between its pixels.
+    fn at(&self, x: f32, y: f32) -> [f32; 3] {
+        let (fx, fy) = ((x * self.w as f32 - 0.5).max(0.0), (y * self.h as f32 - 0.5).max(0.0));
+        let (x0, y0) = ((fx as usize).min(self.w - 1), (fy as usize).min(self.h - 1));
+        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
+        let (tx, ty) = (fx.fract(), fy.fract());
+        std::array::from_fn(|k| {
+            let p = |x: usize, y: usize| self.rgb[(y * self.w + x) * 3 + k] as f32 / 255.0;
+            (p(x0, y0) * (1.0 - tx) + p(x1, y0) * tx) * (1.0 - ty) + (p(x0, y1) * (1.0 - tx) + p(x1, y1) * tx) * ty
+        })
+    }
+}
+
+/// A picture's size in the strip, and the room between, at scale `u`.
+pub const STRIP: (f32, f32, f32) = (116.0, 72.0, 8.0);
+
+/// The sheep shown lately, one above another: each its picture (None: not
+/// taken yet), its button, and whether it is the one playing.
+pub fn strip(items: &[(Option<&Thumb>, char, bool)], u: f32, hover: Option<char>) -> Card {
+    let (w, h, gap) = ((STRIP.0 * u).round(), (STRIP.1 * u).round(), (STRIP.2 * u).round());
+    let mut c = Card::new(w + 2.0 * gap, items.len() as f32 * (h + gap) + gap);
+    let (cw, ch) = (c.w as f32, c.h as f32);
+    c.rounded([0.0, 0.0, cw, ch], 13.0 * u, PANEL, EDGE, u.max(1.0));
+    for (i, &(thumb, action, now)) in items.iter().enumerate() {
+        let (x, y) = (gap, gap + i as f32 * (h + gap));
+        let over = hover == Some(action);
+        let r = 7.0 * u;
+        if let Some(t) = thumb {
+            // cropped to the box's shape, about its middle
+            let (ta, ba) = (t.w as f32 / t.h as f32, w / h);
+            let (sx, sy) = if ta > ba { (ba / ta, 1.0) } else { (1.0, ta / ba) };
+            let lit = if now || over { 1.0 } else { 0.72 };
+            for py in 0..h as i32 {
+                for px in 0..w as i32 {
+                    let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                    let q = [(fx - w / 2.0).abs() - (w / 2.0 - r), (fy - h / 2.0).abs() - (h / 2.0 - r)];
+                    let d = q[0].max(0.0).hypot(q[1].max(0.0)) + q[0].max(q[1]).min(0.0) - r;
+                    let [cr, cg, cb] = t.at(0.5 + (fx / w - 0.5) * sx, 0.5 + (fy / h - 0.5) * sy);
+                    c.blend(x as i32 + px, y as i32 + py, [cr * lit, cg * lit, cb * lit, 1.0], (0.5 - d).clamp(0.0, 1.0));
+                }
+            }
+        } else {
+            c.rounded([x, y, w, h], r, rgb(255, 255, 255, 0.05), EDGE, u.max(1.0));
+        }
+        if now || over {
+            let edge = if now { rgb(255, 190, 110, 0.95) } else { rgb(255, 255, 255, 0.6) };
+            c.rounded([x, y, w, h], r, rgb(0, 0, 0, 0.0), edge, (1.6 * u).max(1.0));
+        }
+        c.buttons.push(Button { x0: x as i32, y0: y as i32, x1: (x + w) as i32, y1: (y + h) as i32, action });
+    }
+    c
+}
+
 /// The key of the button at (`x`, `y`).
 pub fn hit(buttons: &[Button], x: f64, y: f64) -> Option<char> {
     let (x, y) = (x.floor() as i32, y.floor() as i32);
@@ -437,6 +533,24 @@ mod tests {
         let c = controls(&rows(), 1.0, 190.0, None);
         assert!(c.buttons[3].y0 > c.buttons[2].y0);
         assert!(c.w <= 200);
+    }
+
+    #[test]
+    fn the_strip_shows_and_hits_each_sheep() {
+        let t = Thumb::shrink(&[200; 80 * 60 * 3], 80, 60, 24);
+        assert_eq!((t.w, t.h, t.rgb.len()), (24, 18, 24 * 18 * 3));
+        assert!(t.rgb.iter().all(|&v| v == 200));
+        // taller, wider and smaller pictures than the box, and none
+        let odd = Thumb::shrink(&[90; 7 * 300 * 3], 7, 300, 24);
+        let (a, b, c) = (button_code(SHEEP, 0), button_code(SHEEP, 1), button_code(SHEEP, 2));
+        let card = strip(&[(Some(&t), a, false), (Some(&odd), b, true), (None, c, false)], 1.0, Some(a));
+        assert_eq!(card.buttons.len(), 3);
+        for k in &card.buttons {
+            assert!(k.x1 <= card.w as i32 && k.y1 <= card.h as i32);
+            assert_eq!(hit(&card.buttons, k.x0 as f64 + 3.0, k.y0 as f64 + 3.0), Some(k.action));
+        }
+        // buttons without keys have codes apart from each other's
+        assert!(DRUMMER > button_code(GENRE, 64) as u32 && SHEEP + 600 < VOLUME as u32);
     }
 
     #[test]

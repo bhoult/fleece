@@ -31,6 +31,11 @@ pub const SDL_BUTTON_LEFT: u8 = 1;
 pub const SDL_BUTTON_RIGHT: u8 = 3;
 pub const SDL_WINDOWEVENT_SIZE_CHANGED: u8 = 6;
 pub const SDL_WINDOWEVENT_LEAVE: u8 = 11;
+pub const SDL_WINDOWEVENT_SHOWN: u8 = 1;
+pub const SDL_WINDOWEVENT_HIDDEN: u8 = 2;
+pub const SDL_WINDOWEVENT_MINIMIZED: u8 = 7;
+pub const SDL_WINDOWEVENT_MAXIMIZED: u8 = 8;
+pub const SDL_WINDOWEVENT_RESTORED: u8 = 9;
 
 pub const K_ESCAPE: i32 = 27;
 pub const K_TAB: i32 = 9;
