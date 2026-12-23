@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -15725,13 +15725,84 @@ fn to_i16(x: f32) -> i16 {
 
 // ---------------------------------------------------------------- the outside
 
+const KEYS: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
+const MODE_NAMES: [&str; 7] = ["ionian", "dorian", "phrygian", "lydian", "mixolydian", "aeolian", "harmonic minor"];
+
+/// A piece in brief: its tempo, tonic, mode, and meter and style.
+type Brief = (f64, i32, usize, &'static str);
+
+/// What the app asks of the music playing and hears back from it, shared
+/// with whatever makes it (the device's callback, or the thread writing to
+/// pacat). The maker never waits on any of it.
+struct Asks {
+    want: AtomicUsize,
+    /// skips asked for
+    skip: AtomicU64,
+    /// the volume, an f32's bits (0 to 1)
+    volume: AtomicU32,
+    /// the piece playing (the maker only tries this lock, the next buffer
+    /// again if it is held)
+    now: std::sync::Mutex<Option<Brief>>,
+}
+
+/// The music as a player makes it, a buffer at a time: the mix, then the
+/// volume (after the limiter).
+struct Maker {
+    mix: Mix,
+    asks: Arc<Asks>,
+    /// the volume as it glides (None: nothing played yet, it starts where it
+    /// is asked to be)
+    vol: Option<f32>,
+    /// the piece last told
+    told: Option<Brief>,
+}
+
+/// How long the volume takes over most (63 %) of a change, in samples (15 ms).
+const VOL_GLIDE: f32 = 0.015 * SR;
+
+impl Maker {
+    fn new(genre: usize, seed: u64, asks: Arc<Asks>) -> Maker {
+        Maker { mix: Mix::new(genre, seed), asks, vol: None, told: None }
+    }
+
+    fn render(&mut self, out: &mut [f32]) {
+        self.mix.want = self.asks.want.load(Ordering::Relaxed);
+        self.mix.skip = self.asks.skip.load(Ordering::Relaxed);
+        self.mix.render(out);
+        glide(&mut self.vol, f32::from_bits(self.asks.volume.load(Ordering::Relaxed)), out);
+        let piece = self.mix.next.as_ref().unwrap_or(&self.mix.cur).song.log.last().copied();
+        if piece != self.told
+            && let Ok(mut now) = self.asks.now.try_lock()
+        {
+            *now = piece;
+            self.told = piece;
+        }
+    }
+}
+
+/// `out` (interleaved stereo) at the volume `vol`, gliding to `to`; at 1 it
+/// is left as it is, to the bit.
+fn glide(vol: &mut Option<f32>, to: f32, out: &mut [f32]) {
+    let mut v = vol.unwrap_or(to);
+    if v != 1.0 || to != 1.0 {
+        for f in out.chunks_exact_mut(2) {
+            v += (to - v) * (1.0 / VOL_GLIDE);
+            // (a float's last steps would never arrive)
+            if (to - v).abs() < 1e-4 {
+                v = to;
+            }
+            f[0] *= v;
+            f[1] *= v;
+        }
+    }
+    *vol = Some(v);
+}
+
 /// Music playing through the speakers: made in the sound device's own
 /// callback (SDL's real-time audio thread), or failing that on a thread of
 /// its own writing to pacat.
 pub struct Player {
-    want: Arc<AtomicUsize>,
-    /// skips asked for
-    skip: Arc<AtomicU64>,
+    asks: Arc<Asks>,
     stop: Arc<AtomicBool>,
     /// frames made so far (the tests watch it)
     #[cfg_attr(not(test), allow(dead_code))]
@@ -15742,12 +15813,10 @@ pub struct Player {
     device: Option<(crate::sdl::AudioOut, Box<Live>)>,
 }
 
-/// What the device's callback plays: the mix (and its float buffer), and
-/// what the app asks of it.
+/// What the device's callback plays: the music (and its float buffer). The
+/// callback alone takes the lock.
 struct Live {
-    mix: std::sync::Mutex<(Mix, Vec<f32>)>,
-    want: Arc<AtomicUsize>,
-    skip: Arc<AtomicU64>,
+    mix: std::sync::Mutex<(Maker, Vec<f32>)>,
     frames: Arc<AtomicU64>,
 }
 
@@ -15759,8 +15828,6 @@ unsafe extern "C" fn fill(user: *mut std::ffi::c_void, stream: *mut u8, len: std
     let mut g = live.mix.lock().unwrap_or_else(|e| e.into_inner());
     let (mix, buf) = &mut *g;
     buf.resize(out.len(), 0.0);
-    mix.want = live.want.load(Ordering::Relaxed);
-    mix.skip = live.skip.load(Ordering::Relaxed);
     mix.render(buf);
     for (o, &x) in out.iter_mut().zip(buf.iter()) {
         *o = to_i16(x);
@@ -15772,38 +15839,50 @@ impl Player {
     /// Starts playing the music `genre` (an id: `mix_id`), seeded: through the
     /// sound device, else pacat. Error if neither plays.
     pub fn start(genre: usize, seed: u64) -> Result<Player, String> {
-        Player::device(genre, seed).or_else(|e| {
+        Player::start_at(genre, seed, 1.0)
+    }
+
+    /// The same, at `volume` from its first sample (see `set_volume`).
+    pub fn start_at(genre: usize, seed: u64, volume: f32) -> Result<Player, String> {
+        Player::device(genre, seed, volume).or_else(|e| {
             eprintln!("fleece: music through pacat ({e})");
             Player::spawn(
                 &["pacat", "--raw", "--format=s16le", "--rate=48000", "--channels=2", "--latency-msec=200"],
                 genre,
                 seed,
+                volume,
             )
+        })
+    }
+
+    fn asks(genre: usize, volume: f32) -> Arc<Asks> {
+        Arc::new(Asks {
+            want: AtomicUsize::new(genre),
+            skip: AtomicU64::new(0),
+            volume: AtomicU32::new(volume_bits(volume)),
+            now: std::sync::Mutex::new(None),
         })
     }
 
     /// Plays through SDL's default output, made in its callback (4096 frames,
     /// 85 ms, at a time). With PulseAudio's (PipeWire's) server SDL runs the
     /// callback on a real-time thread (round robin, priority 20 here).
-    fn device(genre: usize, seed: u64) -> Result<Player, String> {
+    fn device(genre: usize, seed: u64, volume: f32) -> Result<Player, String> {
         let genre = canon(genre);
-        let want = Arc::new(AtomicUsize::new(genre));
-        let skip = Arc::new(AtomicU64::new(0));
+        let asks = Player::asks(genre, volume);
         let frames = Arc::new(AtomicU64::new(0));
         let live = Box::new(Live {
-            mix: std::sync::Mutex::new((Mix::new(genre, seed), Vec::new())),
-            want: want.clone(),
-            skip: skip.clone(),
+            mix: std::sync::Mutex::new((Maker::new(genre, seed, asks.clone()), Vec::new())),
             frames: frames.clone(),
         });
         // SAFETY: the Live is boxed (it never moves) and dropped only after the device
         let out = unsafe { crate::sdl::AudioOut::open(RATE, 4096, fill, &*live as *const Live as *mut std::ffi::c_void)? };
         eprintln!("fleece: music through {}", out.driver());
-        Ok(Player { want, skip, stop: Arc::new(AtomicBool::new(false)), frames, child: None, thread: None, device: Some((out, live)) })
+        Ok(Player { asks, stop: Arc::new(AtomicBool::new(false)), frames, child: None, thread: None, device: Some((out, live)) })
     }
 
     /// The same, writing to `cmd`'s stdin.
-    fn spawn(cmd: &[&str], genre: usize, seed: u64) -> Result<Player, String> {
+    fn spawn(cmd: &[&str], genre: usize, seed: u64, volume: f32) -> Result<Player, String> {
         let mut child = Command::new(cmd[0])
             .args(&cmd[1..])
             .stdin(Stdio::piped())
@@ -15813,19 +15892,16 @@ impl Player {
             .map_err(|e| format!("{}: {e}", cmd[0]))?;
         let mut pipe = child.stdin.take().expect("piped stdin");
         let genre = canon(genre);
-        let want = Arc::new(AtomicUsize::new(genre));
-        let skip = Arc::new(AtomicU64::new(0));
+        let asks = Player::asks(genre, volume);
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
-        let (w, sk, st, fr) = (want.clone(), skip.clone(), stop.clone(), frames.clone());
+        let (a, st, fr) = (asks.clone(), stop.clone(), frames.clone());
         let thread = std::thread::Builder::new().name("music".into()).spawn(move || {
-            let mut mix = Mix::new(genre, seed);
+            let mut mix = Maker::new(genre, seed, a);
             let mut f = vec![0.0f32; 2 * CHUNK];
             let mut bytes = vec![0u8; 4 * CHUNK];
             // blocking writes pace the generator to the sound server
             while !st.load(Ordering::Relaxed) {
-                mix.want = w.load(Ordering::Relaxed);
-                mix.skip = sk.load(Ordering::Relaxed);
                 mix.render(&mut f);
                 for (o, &x) in bytes.chunks_exact_mut(2).zip(&f) {
                     o.copy_from_slice(&to_i16(x).to_le_bytes());
@@ -15844,7 +15920,7 @@ impl Player {
                 return Err(format!("music thread: {e}"));
             }
         };
-        let mut p = Player { want, skip, stop, frames, child: Some(child), thread: Some(thread), device: None };
+        let mut p = Player { asks, stop, frames, child: Some(child), thread: Some(thread), device: None };
         // a sound server that is not there shows as the player exiting at once
         let t0 = Instant::now();
         while t0.elapsed() < Duration::from_millis(300) {
@@ -15861,18 +15937,44 @@ impl Player {
     /// Switches the music (to an id: `mix_id`), at the next bar line, or beat
     /// when bars are long, with a crossfade.
     pub fn set_genre(&self, genre: usize) {
-        self.want.store(canon(genre), Ordering::Relaxed);
+        self.asks.want.store(canon(genre), Ordering::Relaxed);
     }
 
     pub fn genre(&self) -> usize {
-        self.want.load(Ordering::Relaxed)
+        self.asks.want.load(Ordering::Relaxed)
     }
 
     /// Skips to a new piece of the same music, as a genre switch does: at the
     /// next bar line, or beat when bars are long, with a crossfade.
     pub fn skip(&self) {
-        self.skip.fetch_add(1, Ordering::Relaxed);
+        self.asks.skip.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// How loud it plays: 0 (silent) to 1 (as made, the default), a factor
+    /// on the finished sound, glided over some 50 ms so it never clicks.
+    pub fn set_volume(&self, volume: f32) {
+        self.asks.volume.store(volume_bits(volume), Ordering::Relaxed);
+    }
+
+    /// The volume asked for.
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.asks.volume.load(Ordering::Relaxed))
+    }
+
+    /// The piece playing (the one coming in, during a crossfade), in brief:
+    /// "D dorian, 118 bpm, 4/4 disco". Empty until the first buffer is made.
+    /// Cheap: call it every frame if you like.
+    pub fn now(&self) -> String {
+        let piece = *self.asks.now.lock().unwrap_or_else(|e| e.into_inner());
+        piece.map_or(String::new(), |(bpm, root, mode, meter)| {
+            format!("{} {}, {bpm:.0} bpm, {meter}", KEYS[root.rem_euclid(12) as usize], MODE_NAMES[mode % 7])
+        })
+    }
+}
+
+/// A volume as `Asks` holds it (what is not a number: full).
+fn volume_bits(v: f32) -> u32 {
+    (if v.is_nan() { 1.0 } else { v.clamp(0.0, 1.0) }).to_bits()
 }
 
 impl Drop for Player {
@@ -16145,11 +16247,9 @@ pub fn cli(args: &[String], seed: u64, ending: Ending, fade_in: f64) {
         _ => {}
     }
     let pieces = pieces(genre, seed, secs);
-    const KEYS: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
-    const MODE: [&str; 7] = ["ionian", "dorian", "phrygian", "lydian", "mixolydian", "aeolian", "harmonic minor"];
     let p: Vec<String> = pieces
         .iter()
-        .map(|&(t, bpm, k, m, meter)| format!("{t:.0} s: {bpm:.1} bpm {meter} {} {}", KEYS[k as usize % 12], MODE[m]))
+        .map(|&(t, bpm, k, m, meter)| format!("{t:.0} s: {bpm:.1} bpm {meter} {} {}", KEYS[k as usize % 12], MODE_NAMES[m]))
         .collect();
     println!(
         "{path}: {secs:.1} s of {} (seed {seed}) in {took:.2} s, {:.0}x real time; pieces: {}",
@@ -16222,10 +16322,15 @@ mod tests {
 
     #[test]
     fn player_starts_and_drops_cleanly() {
-        let p = Player::spawn(&["sh", "-c", "exec cat > /dev/null"], 1, 7).expect("player");
+        let p = Player::spawn(&["sh", "-c", "exec cat > /dev/null"], 1, 7, 1.0).expect("player");
         std::thread::sleep(Duration::from_secs(1));
         p.set_genre(2);
         assert_eq!(p.genre(), 2);
+        assert!(p.now().contains(" bpm, "), "{:?}", p.now());
+        p.set_volume(0.25);
+        assert_eq!(p.volume(), 0.25);
+        p.set_volume(7.0);
+        assert_eq!(p.volume(), 1.0);
         let pid = p.child.as_ref().expect("child").id();
         let frames = p.frames.clone();
         assert!(frames.load(Ordering::Relaxed) > RATE as u64 / 2, "it generated too little");
@@ -16237,10 +16342,48 @@ mod tests {
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "child {pid} not reaped");
     }
 
+    /// The volume: at 1 the mix to the bit, a change glided without a step,
+    /// then exactly the factor asked for; the first buffer at the volume the
+    /// player started with.
+    #[test]
+    fn volume_glides() {
+        let asks = Player::asks(TECHNO, 1.0);
+        let mut p = Maker::new(TECHNO, 7, asks.clone());
+        let mut m = Mix::new(TECHNO, 7);
+        let (mut a, mut b) = (vec![0.0f32; 2 * CHUNK], vec![0.0f32; 2 * CHUNK]);
+        for k in 0..200 {
+            if k == 100 {
+                asks.volume.store(volume_bits(0.3), Ordering::Relaxed);
+            }
+            p.render(&mut a);
+            m.render(&mut b);
+            for (x, y) in a.iter().zip(&b) {
+                match k {
+                    0..100 => assert_eq!(x.to_bits(), y.to_bits()),
+                    120.. => assert_eq!(*x, y * 0.3),
+                    _ => assert!(x.abs() <= y.abs()),
+                }
+            }
+        }
+        // on a constant, the steps themselves
+        for (from, to) in [(1.0, 0.0), (0.0, 1.0), (0.5, 0.4)] {
+            let mut v = Some(from);
+            let mut x = vec![1.0f32; 2 * 24000];
+            glide(&mut v, to, &mut x);
+            assert!((x[0] - from).abs() < 0.002);
+            assert!(x.chunks(2).zip(x[2..].chunks(2)).all(|(a, b)| (a[0] - b[0]).abs() < 0.002 && a[0] == a[1]));
+            assert_eq!((x[47999], v), (to, Some(to)));
+        }
+        let mut v = None;
+        let mut x = [1.0f32; 8];
+        glide(&mut v, 0.2, &mut x);
+        assert_eq!(x, [0.2; 8]);
+    }
+
     #[test]
     fn player_fails_when_the_server_is_not_there() {
-        assert!(Player::spawn(&["sh", "-c", "exit 1"], 0, 1).is_err());
-        assert!(Player::spawn(&["/nonexistent/pacat"], 0, 1).is_err());
+        assert!(Player::spawn(&["sh", "-c", "exit 1"], 0, 1, 1.0).is_err());
+        assert!(Player::spawn(&["/nonexistent/pacat"], 0, 1, 1.0).is_err());
     }
 
     #[test]
@@ -16661,7 +16804,7 @@ mod device_tests {
             std::env::set_var("SDL_AUDIODRIVER", "disk");
             std::env::set_var("SDL_DISKAUDIOFILE", &path);
         }
-        let p = Player::device(1, 3).expect("device");
+        let p = Player::device(1, 3, 1.0).expect("device");
         std::thread::sleep(Duration::from_millis(1500));
         let frames = p.frames.load(Ordering::Relaxed);
         drop(p);
