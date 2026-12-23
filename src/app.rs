@@ -901,6 +901,18 @@ impl App {
         true
     }
 
+    /// The wheel over the music's buttons goes through the genres, up being
+    /// back; false when the mouse is on neither.
+    fn wheel_genre(&mut self, back: bool) -> bool {
+        match self.hover.filter(|_| self.hud && self.fades[CONTROLS] > 0.5) {
+            Some('n') => self.cycle_music(back),
+            Some('j') => self.cycle_secondary(back),
+            _ => return false,
+        }
+        self.hud_dirty = true;
+        true
+    }
+
     /// Where the button for key `c` is (drawable pixels), for testing clicks.
     pub fn button_centre(&self, c: char) -> Option<(f64, f64)> {
         let b = self.buttons.iter().find(|b| b.action == c)?;
@@ -923,13 +935,17 @@ impl App {
                 }
                 sdl::SDL_MOUSEBUTTONDOWN => {
                     let (button, clicks) = ev.button();
+                    if button == sdl::SDL_BUTTON_RIGHT {
+                        self.mouse_moved(self.to_drawable(ev.mouse_xy()));
+                        self.wheel_genre(true);
+                    }
                     if button == sdl::SDL_BUTTON_LEFT && !self.click(self.to_drawable(ev.mouse_xy()), clicks) {
                         return false;
                     }
                 }
                 sdl::SDL_MOUSEWHEEL => {
                     let y = ev.wheel_y();
-                    if y != 0 {
+                    if y != 0 && !self.wheel_genre(y > 0) {
                         self.key(if y > 0 { '+' } else { '-' });
                     }
                 }
@@ -1127,14 +1143,12 @@ impl App {
         self.opt_note = Some((note, Instant::now()));
     }
 
-    /// N: the primary genre: music off, then each genre in turn, then off.
-    /// The secondary steps aside when the primary becomes it.
-    fn cycle_music(&mut self) {
+    /// N, or the wheel over its button: the primary genre, a step on or back:
+    /// music off, then each genre in turn, then off. The secondary steps
+    /// aside when the primary becomes it.
+    fn cycle_music(&mut self, back: bool) {
         use crate::music::{GENRES, mix_id, parts};
-        let next = match self.music_id() {
-            None => Some(0),
-            Some(id) => Some(parts(id).0 + 1).filter(|&g| g < GENRES.len()),
-        };
+        let next = step(self.music_id().map(|id| parts(id).0), GENRES.len(), back);
         let Some(g) = next else {
             self.music = None;
             self.music_pending = None;
@@ -1167,14 +1181,14 @@ impl App {
     /// J: the secondary genre, which drums for the primary and lends it half
     /// its instruments: none, then each genre but the primary in turn, then
     /// none. A change starts a new piece (crossfading at the next bar).
-    fn cycle_secondary(&mut self) {
+    fn cycle_secondary(&mut self, back: bool) {
         use crate::music::{GENRES, mix_id, parts};
         let primary = self.music_id().map(|id| parts(id).0);
-        let mut g = self.music_with.map_or(0, |g| g + 1);
-        if Some(g) == primary {
-            g += 1;
+        let mut g = step(self.music_with, GENRES.len(), back);
+        if g.is_some() && g == primary {
+            g = step(g, GENRES.len(), back);
         }
-        self.music_with = (g < GENRES.len()).then_some(g);
+        self.music_with = g;
         if let Some(primary) = primary {
             self.set_music_id(mix_id(primary, self.music_with));
         }
@@ -1298,8 +1312,8 @@ impl App {
             '3' => self.fx.tilt = next(self.fx.tilt, 3),
             'a' => self.fx.audio = next(self.fx.audio, 4),
             'z' => self.optimize(),
-            'n' => self.cycle_music(),
-            'j' => self.cycle_secondary(),
+            'n' => self.cycle_music(false),
+            'j' => self.cycle_secondary(false),
             'y' => {
                 if let Some(p) = &self.music {
                     p.skip();
@@ -1417,6 +1431,16 @@ impl App {
     }
 }
 
+/// The choice after (or before) `at` among none and `n` others, going round.
+fn step(at: Option<usize>, n: usize, back: bool) -> Option<usize> {
+    match (at, back) {
+        (None, false) => Some(0),
+        (None, true) => n.checked_sub(1),
+        (Some(i), false) => Some(i + 1).filter(|&i| i < n),
+        (Some(i), true) => i.checked_sub(1),
+    }
+}
+
 /// What a control does, for the tip over it.
 fn about(action: char) -> &'static str {
     match action {
@@ -1443,8 +1467,8 @@ fn about(action: char) -> &'static str {
         'w' => "a little motion of its own for every sheep",
         '3' => "the flame tilted back in perspective, then with depth of field",
         'i' => "the picture carried on, out of focus, where black bars would be",
-        'n' => "music made up as it plays: off, then each genre",
-        'j' => "a second genre that drums for the first and lends it instruments",
+        'n' => "music made up as it plays: off, then each genre (the wheel, or a right click, goes back)",
+        'j' => "a second genre that drums for the first and lends it instruments (the wheel goes both ways)",
         'y' => "a new piece of the same music",
         'a' => "the show moves to what the speakers play",
         'e' => "Electric Sheep's own frame, scaled to the window",

@@ -28,6 +28,7 @@ pub const SDL_MOUSEMOTION: u32 = 0x400;
 pub const SDL_MOUSEBUTTONDOWN: u32 = 0x401;
 pub const SDL_MOUSEWHEEL: u32 = 0x403;
 pub const SDL_BUTTON_LEFT: u8 = 1;
+pub const SDL_BUTTON_RIGHT: u8 = 3;
 pub const SDL_WINDOWEVENT_SIZE_CHANGED: u8 = 6;
 pub const SDL_WINDOWEVENT_LEAVE: u8 = 11;
 

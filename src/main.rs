@@ -110,7 +110,7 @@ pub struct Opts {
     /// --fade SECS: a video fades in from black and out to black over this,
     /// its music in over half of it (None: 2 s for a video, none for --musicwav)
     pub fade: Option<f64>,
-    /// --samples DIR: the recorded instruments' directory (else ~/.local/share/fleece/samples)
+    /// --samples DIR: the recorded instruments' directory (else ~/.local/share/fleece/samples, or musicbox's when it holds more)
     samples: Option<String>,
     /// --no-samples: the music all synthesiser
     no_samples: bool,
@@ -145,7 +145,7 @@ fn usage() -> ! {
     eprintln!("              what the speakers play for S seconds (10)");
     eprintln!("       fleece --musicwav GENRE SECONDS OUT.wav [--seed N] [--ending natural|fade|cut] [--fade SECS]");
     eprintln!("              generated music to a WAV (cut by default; --fade: faded in over half of SECS)");
-    eprintln!("       --samples DIR: recorded instruments for the music (~/.local/share/fleece/samples by default;");
+    eprintln!("       --samples DIR: recorded instruments for the music (~/.local/share/fleece/samples by default, or musicbox's if fuller;");
     eprintln!("              tools/get-samples.sh fetches them); --no-samples: all synthesiser");
     eprintln!("       fleece --samples-list   the samples directory's SoundFont presets and what loads");
     std::process::exit(2)
