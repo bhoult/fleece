@@ -166,6 +166,8 @@ pub struct App {
     /// (until the show can go there)
     thumbs: Vec<(u32, hud::Thumb)>,
     go_to: Option<usize>,
+    /// the strip of them is up
+    strip_up: bool,
     /// how much of the machine the show takes: full, half, light
     load: u8,
     /// the music's volume, and what muting put away
@@ -329,6 +331,7 @@ impl App {
             pick: None,
             thumbs: Vec::new(),
             go_to: None,
+            strip_up: false,
             load: 0,
             volume: o.volume,
             muted: None,
@@ -659,14 +662,14 @@ impl App {
 
     /// The button at drawable pixel `p`: the genres lie over the rest.
     fn button_at(&self, p: (f64, f64)) -> Option<char> {
-        let up = [self.pick.is_some(), true, true];
+        let up = [self.pick.is_some(), self.strip_up, true];
         self.boxes.iter().zip(up).filter(|b| b.1 && self.hud).find_map(|(b, _)| hud::hit(&b.1, p.0, p.1))
     }
 
     /// Whether the mouse is over the controls.
     fn over_controls(&self) -> bool {
         let Some((mx, my)) = self.mouse else { return false };
-        let up = [self.pick.is_some(), true, true];
+        let up = [self.pick.is_some(), self.strip_up, true];
         self.boxes.iter().zip(up).any(|(([x, y, w, h], _), up)| up && mx >= *x && mx < x + w && my >= *y && my < y + h)
     }
 
@@ -681,13 +684,14 @@ impl App {
         want[TITLE] = up || (self.hud && now < self.title_until);
         want[STATS] = up;
         want[CONTROLS] = up;
-        want[TIP] = up && self.hover.is_some_and(|c| !about(c).is_empty());
+        want[TIP] = up && self.pick.is_none() && self.hover.is_some_and(|c| !about(c).is_empty());
         if !up {
             self.pick = None;
         }
         want[PICK] = self.pick.is_some();
         // the sheep, where there is room for them and more than one
         want[STRIP] = up && self.show.place().1 > 1 && dw as f32 >= 1000.0 * (dh as f32 / 1080.0).max(0.9) && dh >= 600;
+        self.strip_up = want[STRIP];
         // whatever was said last, else (unless hidden) the optimizer's progress or result
         let told = self
             .note
@@ -757,7 +761,7 @@ impl App {
             self.lay_strip(&size, u, w, m);
         }
         // the tip over its button, a note above the controls (or where they were)
-        let top = if want[PICK] { self.boxes[0].0[1] } else { self.boxes[2].0[1] };
+        let top = if self.pick.is_some() { self.boxes[0].0[1] } else { self.boxes[2].0[1] };
         let above = if up { top as f32 } else { h } - m * 0.6;
         if let (true, Some(b)) = (want[TIP], self.hover.and_then(|c| self.boxes.iter().flat_map(|b| &b.1).find(|b| b.action == c)).copied()) {
             let line = Line::new(12.5, true, format!("{}  ", hud::key_name(b.action)), hud::BRIGHT).and(about(b.action), hud::SOFT);
@@ -820,7 +824,7 @@ impl App {
         let (_, th, gap) = hud::STRIP;
         let n = (((room / u - gap) / (th + gap)) as usize).min(6);
         let here = self.show.place().0 - 1;
-        let sheep = self.show.recent(n);
+        let sheep = self.show.around(n);
         let key = format!("{size}{here}{:?}{:?}", self.hover, sheep.iter().map(|s| (s.1, self.thumbs.iter().any(|t| t.0 == s.1))).collect::<Vec<_>>());
         if key == self.drawn[STRIP] {
             return;
@@ -879,7 +883,7 @@ impl App {
         let g = |v: f64| if v >= 1e9 { format!("{:.1} G/s", v / 1e9) } else { format!("{:.0} M/s", v / 1e6) };
         let place = self.show.place();
         let dot = "  \u{b7}  ";
-        vec![
+        let mut lines = vec![
             Line::new(19.0, true, format!("{:.0} fps", self.fps), hud::BRIGHT)
                 .and(format!("   {:.0} samples a pixel{}", self.quality, if self.target_q.is_some() { ", fixed" } else { "" }), hud::SOFT),
             Line::new(
@@ -908,7 +912,12 @@ impl App {
                 ),
                 hud::FAINT,
             ),
-        ]
+        ];
+        // the song: its key, tempo and beat
+        if let Some(now) = self.music.as_ref().map(|p| p.now()).filter(|s| !s.is_empty()) {
+            lines.push(Line::new(12.5, false, now, hud::SOFT));
+        }
+        lines
     }
 
     /// The controls, in rows: the show, how it looks, the sound, the
@@ -1018,6 +1027,11 @@ impl App {
                     'n' | 'j' => self.pick = if self.pick == Some(c) { None } else { Some(c) },
                     c => return self.key(c),
                 }
+                return true;
+            }
+            // a click beside the genres puts them away
+            if self.pick.is_some() {
+                (self.pick, self.hud_dirty) = (None, true);
                 return true;
             }
             // between two buttons
@@ -1368,10 +1382,10 @@ impl App {
 
     /// Starts the music player on `genre` (an id), and turns audio on.
     fn begin_music(&mut self, genre: usize) {
-        match crate::music::Player::start(genre, self.music_seed) {
+        let volume = if self.muted.is_some() { 0.0 } else { self.volume };
+        match crate::music::Player::start_at(genre, self.music_seed, volume) {
             Ok(p) => {
                 self.music = Some(p);
-                self.send_volume();
                 if self.fx.audio == 0 {
                     self.fx.audio = 2;
                 }

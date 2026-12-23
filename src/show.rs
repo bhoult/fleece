@@ -289,10 +289,11 @@ impl Show {
         true
     }
 
-    /// The last `n` sheep of the history, oldest first: place in it, id, name.
-    pub fn recent(&self, n: usize) -> Vec<(usize, u32, &str)> {
-        let from = self.history.len().saturating_sub(n);
-        self.history.iter().enumerate().skip(from).map(|(i, s)| (i, s.id, s.genome.name.as_str())).collect()
+    /// `n` sheep of the history around the one playing, oldest first, those
+    /// before it as far as there are any: (place in it, id).
+    pub fn around(&self, n: usize) -> Vec<(usize, u32)> {
+        let from = (self.pos + 2).saturating_sub(n).min(self.history.len().saturating_sub(n));
+        self.history.iter().enumerate().skip(from).take(n).map(|(i, s)| (i, s.id)).collect()
     }
 
     /// Where the show is in its history: (1-based position, length).
