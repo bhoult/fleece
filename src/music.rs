@@ -123,6 +123,7 @@ const NG: usize = GENRES.len();
 // ones, their composer and their tables
 mod celtic;
 mod indonesian;
+mod levels;
 mod phrasing;
 mod starconflict;
 mod styled;
@@ -1435,6 +1436,8 @@ const LOOK: usize = 48;
 /// A lookahead peak limiter: the gain each sample needs, its minimum over the
 /// next millisecond, a release, then a millisecond's moving average, applied
 /// to the signal delayed a millisecond (so it is down before any peak arrives).
+/// A peak between two samples counts too (`HALF`): what a DAC or a lossy
+/// codec makes of them went up to 1.7 dB over the ceiling without it.
 #[derive(Clone)]
 struct Limiter {
     ceil: f32,
@@ -1446,7 +1449,13 @@ struct Limiter {
     rel: f32,
     n: u64,
     i: usize,
+    /// the last eight samples, the newest last
+    last: [[f32; 2]; 8],
 }
+
+/// The signal half way between two samples: a windowed sinc over the four
+/// either side, from the nearest out.
+const HALF: [f32; 4] = [0.6105, -0.1462, 0.0392, -0.0035];
 
 impl Limiter {
     fn new(ceil: f32) -> Limiter {
@@ -1460,12 +1469,18 @@ impl Limiter {
             rel: 1.0 - (-1.0 / (0.08 * SR)).exp(),
             n: 0,
             i: 0,
+            last: [[0.0; 2]; 8],
         }
     }
 
     #[inline]
     fn tick(&mut self, l: f32, r: f32) -> (f32, f32) {
-        let pk = l.abs().max(r.abs());
+        self.last.copy_within(1.., 0);
+        self.last[7] = [l, r];
+        let x = &self.last;
+        // (four samples late, of the 48 the gain has to come down in)
+        let mid = |c: usize| (0..4).map(|k| HALF[k] * (x[3 - k][c] + x[4 + k][c])).sum::<f32>().abs();
+        let pk = l.abs().max(r.abs()).max(mid(0)).max(mid(1));
         let need = if pk > self.ceil { self.ceil / pk } else { 1.0 };
         while self.req.back().is_some_and(|&(_, v)| v >= need) {
             self.req.pop_back();
@@ -1508,6 +1523,10 @@ struct Master {
     dc: [f32; 4],
     ms: f32,
     agc: f32,
+    /// the piece's own gain on the levelled sound, ahead of the knee and the
+    /// limiter (`levels::out_gain`), gliding to the next piece's
+    out: f32,
+    out_to: f32,
     /// how much of the level's error the leveller takes out (as a power),
     /// and the most it adds
     lk: f32,
@@ -1544,6 +1563,8 @@ impl Master {
             dc: [0.0; 4],
             ms: 0.04,
             agc: 1.0,
+            out: 1.0,
+            out_to: 1.0,
             lk: 0.5,
             lmax: 2.0,
             lim: Limiter::new(0.89),
@@ -1603,8 +1624,8 @@ impl Master {
         l *= self.gain;
         r *= self.gain;
         self.ms += ((l * l + r * r) * 0.5 - self.ms) * (1.0 / (3.0 * SR));
-        l *= self.agc;
-        r *= self.agc;
+        l *= self.agc * self.out;
+        r *= self.agc * self.out;
         // DC blocker (-3 dB at 4 Hz)
         let yl = l - self.dc[0] + 0.9995 * self.dc[1];
         let yr = r - self.dc[2] + 0.9995 * self.dc[3];
@@ -1621,6 +1642,7 @@ impl Master {
     fn block(&mut self, n: usize) {
         let want = (self.target / (self.ms.sqrt() + 1e-6)).powf(self.lk).clamp(0.5, self.lmax);
         self.agc += (want - self.agc) * (n as f32 / (2.5 * SR));
+        self.out += (self.out_to - self.out) * (n as f32 / (0.5 * SR));
     }
 }
 
@@ -3349,10 +3371,10 @@ impl Song {
             return;
         }
         let sec = self.plan[self.sec];
-        // where it can turn: a section's start, or every second bar of a main
-        // section or a break
+        // where it can turn: a section's start, or every second bar of it (of
+        // an intro or a build only when the outro would else come far too early)
         let inner = matches!(sec.kind, MAIN | BREAK);
-        if self.sec_bar != 0 && !(self.sec_bar.is_multiple_of(2) && inner) {
+        if !self.sec_bar.is_multiple_of(2) || (self.sec + 1 == self.plan.len() && self.sec_bar != 0) {
             return;
         }
         let bar = self.bar_steps() as f64 * self.step_len();
@@ -3382,6 +3404,21 @@ impl Song {
             let next = if inner { rest.min(2.0 * bar) } else { rest };
             let (late, early) = (t0 + next + outro - e.at, e.at - (t0 + outro));
             if late <= 0.0 || (late <= e.slack && late < early) {
+                return;
+            }
+            // an intro or a build too long to wait for, and the outro now
+            // more than two bars early (as much as 13 s: techno's first
+            // sections are eight bars each): on to a main section, a build
+            // at once and an intro half way through, when four bars of it fit;
+            // else two bars more of this one
+            if !inner && early > 2.0 * bar {
+                let through = sec.kind != INTRO || 2 * self.sec_bar >= sec.bars;
+                let main = (self.sec + 1..last).chain((0..self.sec).rev()).find(|&k| self.plan[k].kind == MAIN);
+                if let Some(m) = main.filter(|_| through && early >= 4.0 * bar) {
+                    self.sec = m;
+                    self.sec_bar = 0;
+                    self.section_start(s);
+                }
                 return;
             }
             self.sec = last;
@@ -3494,6 +3531,10 @@ impl Song {
             _ => "4/4",
         };
         self.log.push((self.bpm, self.root, self.mode, meter));
+        s.m.out_to = levels::out_gain(self.genre, meter);
+        if self.piece == 1 {
+            s.m.out = s.m.out_to;
+        }
     }
 
     fn section_start(&mut self, s: &mut Synth) {
@@ -16044,6 +16085,14 @@ const END_FADE: f64 = 1.5;
 /// The music's fade-out where it is faded (seconds).
 pub const FADE_OUT: f64 = 4.0;
 
+/// Asks `song` (of the music `genre`) for a natural ending in `secs` seconds:
+/// its last bar `end_tail` before then (or as late as a second before the
+/// end, or 2.5 s after the mark, if that is nearer it).
+fn end_in(song: &mut Song, genre: usize, secs: f64) {
+    let tail = end_tail(genre);
+    song.end_at((secs - tail).max(0.0) * RATE as f64, (tail - 1.0).clamp(0.5, 2.5) * RATE as f64);
+}
+
 /// Renders `secs` seconds of the music `genre` (an id) with `seed` to a
 /// 16-bit stereo 48 kHz WAV (deterministic for a given genre and seed),
 /// ending as `ending` says (but for a cut, 0.1 s of silence after: a video's
@@ -16070,10 +16119,7 @@ pub fn render_wav(genre: usize, seed: u64, secs: f64, path: &str, ending: Ending
     data.extend_from_slice(&(bytes as u32).to_le_bytes());
     let mut mix = Mix::new(genre, seed);
     if ending == Ending::Natural {
-        let tail = end_tail(genre);
-        // (the last bar as late as a second before the end, or 2.5 s after the
-        // mark, if that is nearer it)
-        mix.cur.song.end_at((secs - tail).max(0.0) * RATE as f64, (tail - 1.0).clamp(0.5, 2.5) * RATE as f64);
+        end_in(&mut mix.cur.song, genre, secs);
     }
     let mut f = vec![0.0f32; 2 * CHUNK];
     let mut left = frames;
@@ -16478,6 +16524,128 @@ mod tests {
         assert_eq!(render(SKA, 5, 2.0), render(SKA, 5, 2.0));
         assert_ne!(render(SKA, 5, 2.0), render(SKA, 6, 2.0));
         assert_eq!(render(MARIACHI, 5, 2.0), render(MARIACHI, 5, 2.0));
+    }
+
+    /// Where a natural ending of `secs` seconds has its last bar end (the
+    /// composer run alone), and where it was asked to.
+    fn ending(genre: usize, seed: u64, secs: f64) -> (Option<f64>, f64) {
+        let mut e = Engine::new(genre, seed);
+        end_in(&mut e.song, genre, secs);
+        let mut ev = Vec::new();
+        while e.song.end.is_some_and(|x| x.done.is_none()) && e.pos < (secs + 60.0) * SR as f64 {
+            e.pos += e.song.bar(&mut e.syn, e.pos, &mut ev);
+            ev.clear();
+        }
+        (e.song.end.and_then(|x| x.done).map(|d| d / SR as f64).filter(|&d| d < secs), (secs - end_tail(genre)).max(0.0))
+    }
+
+    /// A natural ending lands by its mark: never 6 s before it (a bar or two
+    /// of the slowest genres; techno's once came 13 s early), nor past the end.
+    #[test]
+    fn endings_land() {
+        for g in 0..NG {
+            for secs in [30.0, 45.0, 60.0, 90.0] {
+                for seed in (0..12).chain([21]) {
+                    let (done, at) = ending(g, seed, secs);
+                    let d = done.unwrap_or_else(|| panic!("{} seed {seed}, {secs} s: no ending", GENRES[g]));
+                    assert!(at - d < 6.0, "{} seed {seed}, {secs} s: ends at {d:.1} s, asked for {at:.1}", GENRES[g]);
+                }
+            }
+        }
+    }
+
+    /// cargo test --release --bin fleece endings_survey -- --ignored --nocapture
+    #[test]
+    #[ignore = "prints a table"]
+    fn endings_survey() {
+        for secs in [30.0, 45.0, 60.0, 90.0] {
+            let (mut n, mut faded, mut off) = (0, 0, Vec::new());
+            for g in 0..NG {
+                let mut v: Vec<(f64, u64)> = Vec::new();
+                let mut f = 0;
+                for seed in 0..40u64 {
+                    n += 1;
+                    match ending(g, seed, secs) {
+                        (Some(d), at) => v.push((at - d, seed)),
+                        _ => f += 1,
+                    }
+                }
+                faded += f;
+                v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                off.extend(v.iter().map(|x| x.0));
+                if let (Some(lo), Some(hi)) = (v.first(), v.last()) {
+                    println!("{secs} {:12} faded {f:2}  early by {:5.1} to {:5.1} (seed {}), median {:5.1}", GENRES[g], lo.0, hi.0, hi.1, v[v.len() / 2].0);
+                } else {
+                    println!("{secs} {:12} faded {f:2}", GENRES[g]);
+                }
+            }
+            let over = |x: f64| off.iter().filter(|&&d| d > x).count();
+            println!("{secs} ALL: {n} runs, {faded} faded, early by >2 s {}, >4 s {}, >8 s {}, >12 s {}", over(2.0), over(4.0), over(8.0), over(12.0));
+        }
+    }
+
+    /// A skip and a change of genre 24 s in: the level (dB, over 0.4 s) before
+    /// it, at its lowest and highest across the crossfade, and after.
+    #[test]
+    #[ignore = "prints a table, on the recorded instruments"]
+    fn crossfade_survey() {
+        samples::load_now();
+        let db = |b: &[f32]| 10.0 * (b.iter().map(|x| (x * x) as f64).sum::<f64>() / b.len() as f64 + 1e-9).log10();
+        let (mut dips, mut jumps) = (Vec::new(), Vec::new());
+        for g in 0..NG {
+            for (seed, to) in [(1, g), (2, g), (3, (g + 9) % NG), (4, (g + 15) % NG)] {
+                let mut m = Mix::new(g, seed);
+                let mut b = vec![0.0f32; 2 * 4800];
+                let mut v = Vec::new();
+                let mut at = None;
+                for k in 0..360 {
+                    if k == 240 {
+                        (m.want, m.skip) = (to, (to == g) as u64);
+                    }
+                    m.render(&mut b);
+                    if at.is_none() && m.next.is_some() {
+                        at = Some(k);
+                    }
+                    v.push(b.clone());
+                }
+                let at = at.expect("a switch");
+                let w = |k: usize| db(&v[k..k + 4].concat());
+                let (before, after) = (db(&v[at - 40..at].concat()), db(&v[at + 14..at + 54].concat()));
+                let across: Vec<f64> = (at..at + 14).map(w).collect();
+                let lo = across.iter().copied().fold(0.0, f64::min);
+                let hi = across.iter().copied().fold(-90.0, f64::max);
+                println!("{:12} to {:12} before {before:6.1}  lowest {lo:6.1}  highest {hi:6.1}  after {after:6.1}  dip {:5.1}", GENRES[g], GENRES[to], before.min(after) - lo);
+                dips.push(before.min(after) - lo);
+                jumps.push(hi - before.max(after));
+            }
+        }
+        for (what, mut x) in [("dip", dips), ("jump", jumps)] {
+            x.sort_by(f64::total_cmp);
+            println!("{what}: median {:.1} dB, 90 % {:.1}, most {:.1}", x[x.len() / 2], x[x.len() * 9 / 10], x[x.len() - 1]);
+        }
+    }
+
+    /// The limiter's work per genre: how much of the time it takes more than
+    /// 1 dB off, and how much of it the knee bends the peaks.
+    #[test]
+    #[ignore = "prints a table, on the recorded instruments"]
+    fn limiter_survey() {
+        samples::load_now();
+        for g in 0..NG {
+            let (mut n, mut hard, mut db) = (0u64, 0u64, 0.0f64);
+            for seed in 1..=4 {
+                let mut m = Mix::new(g, seed);
+                let mut b = [0.0f32; 2 * BLOCK];
+                for _ in 0..(90.0 * SR) as usize / BLOCK {
+                    m.render(&mut b);
+                    let r = -20.0 * m.cur.syn.m.lim.g.log10() as f64;
+                    n += 1;
+                    hard += (r > 1.0) as u64;
+                    db += r;
+                }
+            }
+            println!("{:12} limiting {:.2} dB on average, over 1 dB {:.1} % of the time", GENRES[g], db / n as f64, 100.0 * hard as f64 / n as f64);
+        }
     }
 
     #[test]
