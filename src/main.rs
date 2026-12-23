@@ -119,6 +119,8 @@ pub struct Opts {
     volume: f32,
     load_level: u8,
     stay: bool,
+    /// v2's effects, for V when it starts in classic
+    fx_v2: app::Fx,
 }
 
 /// Electric Sheep's frame sizes: the standard flock and the HD (gold) one.
@@ -132,6 +134,8 @@ fn usage() -> ! {
     eprintln!("              [--classic] [--glow 0-3] [--trails 0-2] [--levels|--drift|--hue|--wobble|--backdrop on|off]");
     eprintln!("              [--tilt 0-2] [--audio [MUSIC]] [--audio-strength 0-3] [--music GENRE] [--sound-delay MS]");
     eprintln!("              [--optimize on|off] [--supersample 1-4] [--taste on|off]");
+    eprintln!("              [--load-level full|half|light] [--volume 0-100] [--stay on|off]");
+    eprintln!("       the window starts with the effects, volume and load it was left with, unless they are given (--fresh: the defaults)");
     eprintln!("       (default: Electric Sheep's 800x592 frame, scaled to the window, at 30 fps, with v2's");
     eprintln!("       effects: glow, short trails, auto levels, camera drift, motion for every sheep; --classic: none)");
     eprintln!("       --music GENRE: generated music the show follows ({}; or two, as polka+techno: the first's music, the second's drums); a video's soundtrack", music::cli_names());
@@ -165,7 +169,11 @@ fn parse() -> Opts {
         return o;
     }
     let saved = std::fs::read_to_string(settings_path()).unwrap_or_default();
-    parse_args(sane_settings(&saved).into_iter().chain(given).collect())
+    let saved = sane_settings(&saved);
+    let mut o = parse_args(saved.iter().cloned().chain(given).collect());
+    // under --classic too, V finds the effects as they were left
+    o.fx_v2 = parse_args(saved).fx;
+    o
 }
 
 /// Where the window keeps its settings between runs.
@@ -239,6 +247,7 @@ fn parse_args(args: Vec<String>) -> Opts {
         volume: 1.0,
         load_level: 0,
         stay: false,
+        fx_v2: app::Fx::V2,
     };
     let mut seconds: Option<f64> = None;
     // the render size: Electric Sheep's unless a size or scale says otherwise

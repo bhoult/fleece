@@ -361,7 +361,7 @@ impl App {
             credit_secs: o.credit_secs,
             build_ms: 0.0,
             fx: o.fx,
-            fx_saved: if o.fx.classic() { Fx::V2 } else { o.fx },
+            fx_saved: if o.fx.classic() { o.fx_v2 } else { o.fx },
             look: Look::default(),
             supersample,
             exposure: 0.0,
