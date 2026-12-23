@@ -238,7 +238,7 @@ impl Gpu {
         unsafe { gl.glGetIntegerv(GL_MAX_COMPUTE_SHARED_MEMORY_SIZE, &mut shared) };
         let de_reach = (12..=24u32).rev().find(|r| (16 + 2 * r).pow(2) * 20 + 16 <= shared.max(0) as u32).unwrap_or(12);
         let hd = header();
-        // 64-bit atomics (NVIDIA) halve the histogram traffic
+        // 64-bit atomics (NVIDIA): one a point instead of four (iterate.comp)
         let ext = if std::env::var_os("FLEECE_NO_INT64").is_none()
             && gl.has_extension("GL_NV_shader_atomic_int64")
             && gl.has_extension("GL_NV_gpu_shader5")
@@ -258,7 +258,7 @@ impl Gpu {
         let iter_src = format!("{hd}{ext}{exp}{ITERATE}");
         let p_iter = Gpu::iter_prog(&gl, &iter_src, None)?;
         let p_reset = gl.program("reset.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}{RESET}"))])?;
-        let p_merge = gl.program("merge.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}{MERGE}"))])?;
+        let p_merge = gl.program("merge.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}{ext}{MERGE}"))])?;
         let p_de = gl.program("de.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}#define DE_R {de_reach}\n{DE}"))])?;
         let p_finish = gl.program("finish.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}{FINISH}"))])?;
         let p_glow = gl.program("glow.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}{GLOW}"))])?;

@@ -18,8 +18,11 @@ layout(std430, binding = 1) restrict buffer Walk { vec4 walk[]; };
 // prev | fuse << 8, and z's bits (THREE_D)
 layout(std430, binding = 2) restrict buffer Aux { uvec2 aux[]; };
 #ifdef HIST64
-// r | g << 32 and b | count << 32: two 64-bit atomics a point instead of four
-// (the same bytes as four uints r, g, b, count)
+// One 64-bit atomic a point: hist[i] is a bucket's r, g, b and count sums,
+// 16 bits each, added as one number. The old value it returns shows when a
+// sum carried out of its 16 bits; that adds 1 to the sum's 16 bits in the
+// bucket's second word, hist[buckets + i] (once in 257 points or more).
+// merge.comp puts the exact sums back together.
 layout(std430, binding = 3) restrict buffer Hist { uint64_t hist[]; };
 #else
 layout(std430, binding = 3) restrict buffer Hist { uint hist[]; };
@@ -163,6 +166,9 @@ void main() {
     uint xaos = smp[s].info.z != 0 ? 1u : 0u;
     vec4 cam0 = smp[s].cam0, cam1 = smp[s].cam1;
     uint w = uint(u_size.x);
+#ifdef HIST64
+    uint buckets = w * uint(u_size.y);
+#endif
     for (int it = 0; it < u_iters; it++) {
         uint r = rnd();
         uint e = prev * xaos * PICKN + (r >> 22);
@@ -213,13 +219,22 @@ void main() {
             col = spal[clamp(int(f.z * 256.0), 0, 255)];
         }
 #ifdef HIST64
-        uint i = (uint(py) * w + uint(px)) * 2u;
+        uint i = uint(py) * w + uint(px);
 #ifdef EXP_RANDADDR
-        i = (rnd() % (w * uint(u_size.y))) * 2u;
+        i = rnd() % buckets;
 #endif
-        atomicAdd(hist[i], uint64_t(col & 255u) | (uint64_t((col >> 8) & 255u) << 32));
+        // r | g << 16 | b << 32 | 1 << 48
+        uvec2 add = uvec2((col & 255u) | ((col & 0xff00u) << 8), ((col >> 16) & 255u) | 0x10000u);
+        uvec2 old = unpackUint2x32(atomicAdd(hist[i], packUint2x32(add)));
 #ifndef EXP_ONEATOMIC
-        atomicAdd(hist[i + 1u], uint64_t((col >> 16) & 255u) | (uint64_t(1u) << 32));
+        // the carries out of bits 15, 31, 47 and 63 of old + add
+        uint c0, c1, c2;
+        uint lo = uaddCarry(old.x, add.x, c0);
+        uint hi = uaddCarry(old.y, add.y, c1);
+        hi = uaddCarry(hi, c0, c2);
+        uvec4 carry = uvec4(((old.x ^ add.x ^ lo) >> 16) & 1u, c0, ((old.y ^ add.y ^ hi) >> 16) & 1u, c1 | c2);
+        if (any(notEqual(carry, uvec4(0u))))
+            atomicAdd(hist[buckets + i], packUint2x32(uvec2(carry.x | (carry.y << 16), carry.z | (carry.w << 16))));
 #endif
 #else
         uint i = (uint(py) * w + uint(px)) * 4u;
