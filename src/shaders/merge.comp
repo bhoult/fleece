@@ -13,10 +13,13 @@ layout(rgba32f, binding = 0) uniform image2D acc;
 uniform int u_cpu;
 uniform float u_decay;
 uniform ivec2 u_size;
+// per 16 x 16 tile the fewest hits of a lit bucket (as a float's bits; all
+// ones: none is lit), from which de.comp knows how far its kernels reach
+layout(std430, binding = 7) writeonly buffer Tiles { uint fewest[]; };
+shared uint sfew;
 
-void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= u_size.x || p.y >= u_size.y) return;
+// bucket p's new sums, stored; its hits
+float bucket(ivec2 p) {
     uint i = uint(p.y * u_size.x + p.x);
 #ifdef HIST64
     uvec2 l = hist[i], h = hist[uint(u_size.x * u_size.y) + i];
@@ -38,4 +41,17 @@ void main() {
     }
     if (u_decay > 0.0) v += u_decay * imageLoad(acc, p);
     imageStore(acc, p, v);
+    return v.w;
+}
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) sfew = 0xffffffffu;
+    barrier();
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x < u_size.x && p.y < u_size.y) {
+        float n = bucket(p);
+        if (n > 0.0) atomicMin(sfew, floatBitsToUint(n));
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) fewest[gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x] = sfew;
 }

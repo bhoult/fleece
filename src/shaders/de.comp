@@ -13,6 +13,8 @@ layout(local_size_x = 16, local_size_y = 16) in;
 layout(binding = 0) uniform sampler2D acc;
 layout(rgba32f, binding = 1) uniform writeonly image2D dens;
 layout(std430, binding = 5) readonly buffer Norm { float knorm[]; };
+// merge.comp's fewest hits of a lit bucket per tile (all ones: none lit)
+layout(std430, binding = 7) readonly buffer Tiles { uint fewest[]; };
 
 uniform ivec2 u_size;    // buckets
 uniform vec2 u_k;        // k1 = brightness * 268 / 256, k2 = (ppu ss)^2 / samples
@@ -20,9 +22,12 @@ uniform vec4 u_de;       // cmax (0 = off), cmin, curve, unused
 
 // DE_R: the widest reach (from the shared memory there is)
 #define T (16 + 2 * DE_R)
+// how many tiles away that is
+#define TILES ((DE_R + 15) / 16)
 shared vec4 sv[T * T];
 shared float sh[T * T];
 shared uint smax;
+shared int shalo;
 
 // flam3_create_de_filters: kernel k has width cmax / (k + 1)^curve; past 100
 // hits the kernels are spaced by (hits - 100)^curve
@@ -36,62 +41,91 @@ float kernel_width(float f) {
     return max(u_de.x / pow(k + 1.0, u_de.z), u_de.y);
 }
 
-// rgb (average palette colour * t) and t of a bucket
-vec4 tone_value(ivec2 p) {
-    if (p.x < 0 || p.y < 0 || p.x >= u_size.x || p.y >= u_size.y) return vec4(0.0);
-    vec4 a = texelFetch(acc, p, 0);
+// rgb (average palette colour * t) and t of a bucket's sums
+vec4 tone_value(vec4 a) {
     if (a.w <= 0.0) return vec4(0.0);
     float t = u_k.x * log(1.0 + a.w * u_k.y);
     return vec4(a.rgb / (255.0 * a.w) * t, t);
 }
 
-void main() {
-    ivec2 base = ivec2(gl_WorkGroupID.xy) * 16 - DE_R;
-    bool de = u_de.x > 0.0;
-    if (de) {
-        uint li = gl_LocalInvocationIndex;
-        if (li == 0u) smax = 0u;
-        barrier();
-        float hmax = 0.0;
-        for (uint i = li; i < uint(T * T); i += 256u) {
-            ivec2 q = base + ivec2(int(i) % T, int(i) / T);
-            vec4 v = tone_value(q);
-            float h = 0.0;
-            if (v.w > 0.0) {
-                float f = texelFetch(acc, q, 0).w;
-                h = kernel_width(f);
-                v /= knorm[min(int(h * 16.0 + 0.5), 1023)];
-            }
-            sv[i] = v;
-            sh[i] = h;
-            hmax = max(hmax, h);
+vec4 sums(ivec2 p) {
+    if (p.x < 0 || p.y < 0 || p.x >= u_size.x || p.y >= u_size.y) return vec4(0.0);
+    return texelFetch(acc, p, 0);
+}
+
+// how far round this tile lit buckets' kernels can reach into it (-1: there
+// are none, and the tile is black)
+int halo() {
+    ivec2 t = ivec2(gl_WorkGroupID.xy), n = ivec2(gl_NumWorkGroups.xy);
+    int far = -1;
+    for (int dy = -TILES; dy <= TILES; dy++) {
+        for (int dx = -TILES; dx <= TILES; dx++) {
+            ivec2 q = t + ivec2(dx, dy);
+            if (q.x < 0 || q.y < 0 || q.x >= n.x || q.y >= n.y) continue;
+            uint few = fewest[q.y * n.x + q.x];
+            if (few == 0xffffffffu) continue;
+            // the fewest hits have the widest kernel (a little over, for rounding)
+            int r = min(int(ceil(kernel_width(uintBitsToFloat(few)) * 1.001)) - 1, DE_R);
+            int apart = max(abs(dx), abs(dy));
+            if (apart == 0 || r > (apart - 1) * 16) far = max(far, r);
         }
-        // the tile's widest kernel bounds the gather (dense tiles reach little)
-        atomicMax(smax, floatBitsToUint(hmax));
-        barrier();
     }
+    return far;
+}
+
+void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= u_size.x || p.y >= u_size.y) return;
+    bool inside = p.x < u_size.x && p.y < u_size.y;
+    if (u_de.x <= 0.0) {
+        if (inside) imageStore(dens, p, tone_value(sums(p)));
+        return;
+    }
+    uint li = gl_LocalInvocationIndex;
+    if (li == 0u) {
+        smax = 0u;
+        shalo = halo();
+    }
+    barrier();
+    int hl = shalo;
+    if (hl < 0) {
+        if (inside) imageStore(dens, p, vec4(0.0));
+        return;
+    }
+    int w = 16 + 2 * hl;
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * 16 - hl;
+    float hmax = 0.0;
+    for (int i = int(li); i < w * w; i += 256) {
+        vec4 a = sums(base + ivec2(i % w, i / w));
+        vec4 v = tone_value(a);
+        float h = 0.0;
+        if (v.w > 0.0) {
+            h = kernel_width(a.w);
+            v /= knorm[min(int(h * 16.0 + 0.5), 1023)];
+        }
+        sv[i] = v;
+        sh[i] = h;
+        hmax = max(hmax, h);
+    }
+    // the widest kernel here bounds the gather (dense tiles reach little)
+    atomicMax(smax, floatBitsToUint(hmax));
+    barrier();
+    if (!inside) return;
     vec4 c = vec4(0.0);
-    if (de) {
-        ivec2 l = ivec2(gl_LocalInvocationID.xy) + DE_R;
-        // a kernel of width h reaches ceil(h) - 1 buckets
-        int reach = min(int(ceil(uintBitsToFloat(smax))) - 1, DE_R);
-        for (int dy = -reach; dy <= reach; dy++) {
-            int row = (l.y + dy) * T + l.x;
-            for (int dx = -reach; dx <= reach; dx++) {
-                int i = row + dx;
-                float h = sh[i];
-                float d2 = float(dx * dx + dy * dy);
-                float hr = ceil(h) - 1.0;
-                if (h > 0.0 && d2 <= h * h && float(max(abs(dx), abs(dy))) <= hr) {
-                    // gauss(1.5 d / h) = e^(-2 (1.5 d / h)^2)
-                    c += sv[i] * exp(-4.5 * d2 / (h * h));
-                }
+    ivec2 l = ivec2(gl_LocalInvocationID.xy) + hl;
+    // a kernel of width h reaches ceil(h) - 1 buckets
+    int reach = min(int(ceil(uintBitsToFloat(smax))) - 1, hl);
+    for (int dy = -reach; dy <= reach; dy++) {
+        int row = (l.y + dy) * w + l.x;
+        for (int dx = -reach; dx <= reach; dx++) {
+            int i = row + dx;
+            float h = sh[i];
+            float d2 = float(dx * dx + dy * dy);
+            float hr = ceil(h) - 1.0;
+            if (h > 0.0 && d2 <= h * h && float(max(abs(dx), abs(dy))) <= hr) {
+                // gauss(1.5 d / h) = e^(-2 (1.5 d / h)^2)
+                c += sv[i] * exp(-4.5 * d2 / (h * h));
             }
         }
-    } else {
-        c = tone_value(p);
     }
     imageStore(dens, p, c);
 }

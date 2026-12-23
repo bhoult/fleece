@@ -199,6 +199,8 @@ pub struct Gpu {
     cpu_ptr: [*mut u32; 2],
     fence: [GLsync; 2],
     acc: GLuint,
+    /// the fewest hits of a lit bucket per 16 x 16 tile of acc
+    tiles: GLuint,
     /// per bucket after density estimation: rgb * t, t
     dens: GLuint,
     out: GLuint,
@@ -344,6 +346,7 @@ impl Gpu {
             cpu_ptr: [std::ptr::null_mut(); 2],
             fence: [std::ptr::null(); 2],
             acc: 0,
+            tiles: 0,
             dens: 0,
             out: 0,
             glowed: 0,
@@ -564,6 +567,9 @@ impl Gpu {
             let n = bw as isize * bh as isize * 16;
             gl.glCreateBuffers(1, &mut self.hist);
             gl.glNamedBufferStorage(self.hist, n, std::ptr::null(), GL_DYNAMIC_STORAGE_BIT);
+            gl.glCreateBuffers(1, &mut self.tiles);
+            let t = bw.div_ceil(16) as isize * bh.div_ceil(16) as isize * 4;
+            gl.glNamedBufferStorage(self.tiles, t, std::ptr::null(), 0);
             let flags = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
             gl.glCreateBuffers(2, self.cpu.as_mut_ptr());
             for i in 0..2 {
@@ -629,6 +635,7 @@ impl Gpu {
             gl.glFinish();
             if self.hist != 0 {
                 gl.glDeleteBuffers(1, &self.hist);
+                gl.glDeleteBuffers(1, &self.tiles);
                 gl.glDeleteBuffers(2, self.cpu.as_ptr());
                 for t in [self.acc, self.dens, self.out, self.glowed, self.out8] {
                     gl.glDeleteTextures(1, &t);
@@ -799,6 +806,7 @@ impl Gpu {
             gl.glProgramUniform2i(self.p_merge, self.loc.mg_size, self.bw as i32, self.bh as i32);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, self.hist);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, self.cpu[cpu.unwrap_or(0)]);
+            gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, self.tiles);
             gl.glBindImageTexture(0, self.acc, 0, 0, 0, GL_READ_WRITE, GL_RGBA32F);
             gl.glDispatchCompute(self.bw.div_ceil(16), self.bh.div_ceil(16), 1);
             gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
@@ -830,6 +838,7 @@ impl Gpu {
             gl.glProgramUniform4f(self.p_de, l[2], cmax, t.de_min * os + 1.0, t.de_curve.max(0.01), 0.0);
             gl.glBindTextureUnit(0, self.acc);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, self.knorm);
+            gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, self.tiles);
             gl.glBindImageTexture(1, self.dens, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA32F);
             gl.glDispatchCompute(self.bw.div_ceil(16), self.bh.div_ceil(16), 1);
             gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
