@@ -1,7 +1,13 @@
 // acc = acc * decay + the GPU's histogram + the CPU's. Decay 1 keeps adding
 // (a still refining), 0 starts afresh, in between blends frames over time.
 layout(local_size_x = 16, local_size_y = 16) in;
+#ifdef HIST64
+// per bucket the low 16 bits of the r, g, b and count sums, then per bucket
+// their carries (iterate.comp)
+layout(std430, binding = 3) readonly buffer Hist { uvec2 hist[]; };
+#else
 layout(std430, binding = 3) readonly buffer Hist { uvec4 hist[]; };
+#endif
 layout(std430, binding = 4) readonly buffer Cpu { uvec4 cpu[]; };
 layout(rgba32f, binding = 0) uniform image2D acc;
 uniform int u_cpu;
@@ -12,7 +18,15 @@ void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= u_size.x || p.y >= u_size.y) return;
     uint i = uint(p.y * u_size.x + p.x);
+#ifdef HIST64
+    uvec2 l = hist[i], h = hist[uint(u_size.x * u_size.y) + i];
+    uvec4 lo = uvec4(l.x & 0xffffu, l.x >> 16, l.y & 0xffffu, l.y >> 16);
+    uvec4 hi = uvec4(h.x & 0xffffu, h.x >> 16, h.y & 0xffffu, h.y >> 16);
+    // each carry also added 1 to the sum above it
+    vec4 v = vec4(lo + (hi << 16) - uvec4(0u, hi.xyz));
+#else
     vec4 v = vec4(hist[i]);
+#endif
     if (u_cpu != 0) v += vec4(cpu[i]);
     if (u_decay > 0.0) v += u_decay * imageLoad(acc, p);
     imageStore(acc, p, v);

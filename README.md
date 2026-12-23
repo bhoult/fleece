@@ -245,7 +245,7 @@ Both run the chaos game on the same frame and add into one picture.
 
 - **GPU:** an OpenGL compute shader runs 262,144 walkers, 64 iterations a dispatch.
   - Each work group caches its time sample's xforms, palette and xform-choice table in shared memory.
-  - Points are added with 64-bit atomics: two per point instead of four (NVIDIA).
+  - Points are added with one 64-bit atomic each instead of four 32-bit ones (NVIDIA): it holds the low 16 bits of a bucket's r, g, b and count, and the value it returns shows the rare carries, which go to a second word. The sums stay exact. The atomics are what limits most sheep, so this gives 1.4-1.8x the points of two atomics.
   - For every sheep (and every edge) a shader with only the variations it uses is compiled in the background (KHR_parallel_shader_compile). It is up to about 2x faster than the general one. The card at the top right says "tuned shader" once it is in use.
   - The number of dispatches per frame adapts to keep the GPU busy for about 85% of the display's frame time.
 - **CPU:** one worker per core except one, at nice 5, so the desktop and the render thread come first.
