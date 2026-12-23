@@ -21,6 +21,10 @@ pub const ITERS: u32 = 64;
 /// Iterations after a (re)start before a walker plots (flam3's fuse).
 pub const FUSE: u32 = 20;
 const QUERY_RING: usize = 4;
+/// The timestamps of a frame's passes besides iterate: before merge, after
+/// merge, density estimation, finish and glow, and round present.
+const STAMPS: usize = 7;
+const PASSES: [&str; STAMPS] = ["", "merge", "de", "finish", "glow", "", "present"];
 
 /// The tone map's settings for one frame (flam3's names and defaults).
 #[derive(Clone, Copy, Debug)]
@@ -231,6 +235,17 @@ pub struct Gpu {
     /// GPU milliseconds of the last measured iterate batch, and its dispatch count
     pub last_ms: Option<(f32, u32)>,
     query_dispatches: [u32; QUERY_RING],
+    /// the other passes' timestamps, and which of them each frame made
+    stamps: [[GLuint; STAMPS]; QUERY_RING],
+    stamped: [u32; QUERY_RING],
+    stamp_frame: usize,
+    /// GPU milliseconds of a frame's passes besides iterate (up at once when
+    /// two frames running took longer, down slowly; None until measured) and
+    /// the last frame's
+    pub rest_ms: Option<f32>,
+    last_rest: f32,
+    /// FLEECE_PROF: each frame's passes to stderr
+    prof: bool,
     nsamples: u32,
     sample_cursor: u32,
 }
@@ -352,6 +367,12 @@ impl Gpu {
             query_frame: 0,
             last_ms: None,
             query_dispatches: [0; QUERY_RING],
+            stamps: [[0; STAMPS]; QUERY_RING],
+            stamped: [0; QUERY_RING],
+            stamp_frame: 0,
+            rest_ms: None,
+            last_rest: 0.0,
+            prof: std::env::var_os("FLEECE_PROF").is_some(),
             nsamples: 1,
             sample_cursor: 0,
         };
@@ -402,6 +423,9 @@ impl Gpu {
             }
             for q in g.queries.iter_mut() {
                 gl.glCreateQueries(GL_TIMESTAMP, 2, q.as_mut_ptr());
+            }
+            for q in g.stamps.iter_mut() {
+                gl.glCreateQueries(GL_TIMESTAMP, STAMPS as i32, q.as_mut_ptr());
             }
             gl.check("GPU setup");
         }
@@ -590,6 +614,10 @@ impl Gpu {
         }
         (self.w, self.h, self.os, self.bw, self.bh) = (w, h, os, bw, bh);
         self.has_frame = false;
+        // the passes' times were another size's
+        self.stamped = [0; QUERY_RING];
+        self.rest_ms = None;
+        self.last_rest = 0.0;
         self.clear_hist();
         Ok(())
     }
@@ -707,10 +735,62 @@ impl Gpu {
         }
     }
 
+    /// Marks this point of the frame's passes on the GPU's clock.
+    fn stamp(&mut self, i: usize) {
+        let f = self.stamp_frame % QUERY_RING;
+        unsafe { self.gl.glQueryCounter(self.stamps[f][i], GL_TIMESTAMP) };
+        self.stamped[f] |= 1 << i;
+    }
+
+    /// A new frame's passes: reads the oldest frame's timestamps in the ring
+    /// (if they are in: it never waits) and starts this one's.
+    fn stamp_start(&mut self) {
+        self.stamp_frame += 1;
+        let f = self.stamp_frame % QUERY_RING;
+        let made = std::mem::take(&mut self.stamped[f]);
+        if made != 0 {
+            let last = 31 - made.leading_zeros() as usize;
+            let mut ready = 0;
+            unsafe { self.gl.glGetQueryObjectiv(self.stamps[f][last], GL_QUERY_RESULT_AVAILABLE, &mut ready) };
+            if ready != 0 {
+                let mut t = [0u64; STAMPS];
+                for (i, t) in t.iter_mut().enumerate().filter(|(i, _)| made >> i & 1 != 0) {
+                    unsafe { self.gl.glGetQueryObjectui64v(self.stamps[f][i], GL_QUERY_RESULT, t) };
+                }
+                let mut ms = 0.0;
+                let mut line = String::new();
+                for i in 1..STAMPS {
+                    // (a frame without glow has no stamp for it)
+                    if made >> (i - 1) & 3 == 3 && !PASSES[i].is_empty() {
+                        let d = t[i].saturating_sub(t[i - 1]) as f32 * 1e-6;
+                        ms += d;
+                        if self.prof {
+                            line += &format!("{}={d:.3} ", PASSES[i]);
+                        }
+                    }
+                }
+                if self.prof {
+                    let (it, n) = self.last_ms.unwrap_or_default();
+                    eprintln!("{line}rest={ms:.3} iterate={it:.3}/{n}");
+                }
+                // one long frame may be another program's doing: two in a row count
+                let both = ms.min(self.last_rest);
+                self.last_rest = ms;
+                self.rest_ms = Some(match self.rest_ms {
+                    Some(r) if both > r => both,
+                    Some(r) => r + (ms.min(r) - r) * 0.1,
+                    None => ms,
+                });
+            }
+        }
+        self.stamp(0);
+    }
+
     /// acc = acc * decay + GPU histogram + CPU histogram `cpu` (decay 1
     /// keeps adding, 0 starts afresh); then the CPU histogram is cleared for
     /// reuse and the GPU's for the next frame.
     pub fn merge(&mut self, cpu: Option<usize>, decay: f32) {
+        self.stamp_start();
         let gl = &self.gl;
         unsafe {
             gl.glUseProgram(self.p_merge);
@@ -732,6 +812,7 @@ impl Gpu {
                 self.fence[i] = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
             }
         }
+        self.stamp(1);
     }
 
     /// The finished frame: density estimation per bucket, flam3's spatial
@@ -753,6 +834,10 @@ impl Gpu {
             gl.glDispatchCompute(self.bw.div_ceil(16), self.bh.div_ceil(16), 1);
             gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
 
+        }
+        self.stamp(2);
+        let gl = &self.gl;
+        unsafe {
             let (fw, filt) = spatial_filter(self.os, t.filter);
             let si = self.stats_frame % STATS_RING;
             let zero = 0u32;
@@ -782,11 +867,13 @@ impl Gpu {
             }
             self.stats_fence[si] = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         }
+        self.stamp(3);
         self.stats_frame += 1;
         self.has_frame = true;
         self.read_stats();
         if self.glow > 0.0 {
             self.run_glow();
+            self.stamp(4);
         }
     }
 
@@ -909,6 +996,7 @@ impl Gpu {
     /// carried on out of focus, and the interface's `cards` (each a card's
     /// index and how far it has faded in).
     pub fn present(&mut self, dw: u32, dh: u32, rect: [f32; 4], backdrop: bool, cards: &[(usize, f32)]) {
+        self.stamp(5);
         let beside = rect[2] < 1.999 || rect[3] < 1.999;
         if backdrop && beside {
             self.run_blur();
@@ -949,6 +1037,7 @@ impl Gpu {
             }
             gl.glDisable(GL_BLEND);
         }
+        self.stamp(6);
     }
 
     /// The tone-mapped frame, RGB8, top row first.

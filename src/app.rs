@@ -527,15 +527,20 @@ impl App {
         [l.rms, l.bands[0], l.bands[1], l.bands[2], l.bands[3], l.beat]
     }
 
-    /// Keeps the GPU's iterations at about 85 % of the display's frame time.
+    /// Keeps the GPU's work on a frame at `budget` of the display's frame
+    /// time: the iterations get what the frame's other passes leave (one
+    /// round at the least).
     fn adapt(&mut self) {
         if let Some((ms, d)) = self.r.gpu.last_ms {
             if d > 0 && ms > 0.0 {
                 let per = ms / d as f32;
-                let target = (self.period * 1000.0) as f32 * self.budget - 1.5;
+                let rest = self.r.gpu.rest_ms.unwrap_or(1.5);
+                let target = (self.period * 1000.0) as f32 * self.budget - rest;
                 let want = (target / per).clamp(1.0, self.max_dispatches as f32);
-                // move a third of the way: the measurement is a few frames old
-                self.dispatches += (want - self.dispatches) / 3.0;
+                // the measurement is a few frames old: up a third of the way,
+                // down (a frame about to be missed) faster
+                let k = if want < self.dispatches { 0.7 } else { 0.33 };
+                self.dispatches += (want - self.dispatches) * k;
             }
         }
     }
