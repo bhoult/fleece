@@ -16486,6 +16486,23 @@ mod tests {
         }
     }
 
+    /// Every genre and every mix once: twenty minutes composed, three seconds
+    /// played (`composer_sweep` over again with many seeds takes far longer).
+    #[test]
+    fn every_mix_composes_and_plays() {
+        for id in (0..IDS).filter(|&id| canon(id) == id) {
+            let mut e = Engine::new(id, id as u64);
+            let mut ev = Vec::new();
+            while e.pos < 1200.0 * SR as f64 {
+                e.pos += e.song.bar(&mut e.syn, e.pos, &mut ev);
+                ev.clear();
+            }
+            assert!(e.song.log.len() >= 3, "{}: {} pieces", name(id), e.song.log.len());
+            let v = render(id, id as u64, 3.0);
+            assert!(v.iter().all(|x| x.is_finite() && x.abs() <= 0.945), "{}", name(id));
+        }
+    }
+
     /// The composer alone through half an hour of many seeds (dozens of
     /// pieces each; overflow checks on in this profile), and the first 20 s
     /// of each as sound.
