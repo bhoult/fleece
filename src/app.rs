@@ -41,6 +41,10 @@ pub struct Fx {
 
 impl Fx {
     pub const CLASSIC: Fx = Fx { glow: 0, trails: 0, levels: false, drift: false, hue: false, wobble: false, backdrop: false, tilt: 0, audio: 0 };
+    /// Electric Sheep's show, whatever is beside the picture.
+    pub fn classic(&self) -> bool {
+        Fx { backdrop: false, ..*self } == Fx::CLASSIC
+    }
     pub const V2: Fx = Fx { glow: 2, trails: 1, levels: true, drift: true, hue: false, wobble: true, backdrop: true, tilt: 0, audio: 0 };
 }
 
@@ -259,7 +263,7 @@ impl App {
         {
             let mut f = show.flock.lock().unwrap();
             f.use_taste = o.taste;
-            f.new_variations = o.fx != Fx::CLASSIC;
+            f.new_variations = !o.fx.classic();
             // the window's taste carries on from last time; tests start from the prior
             if !headless && !o.fresh {
                 f.taste = crate::taste::Taste::load(&crate::taste_path());
@@ -328,7 +332,7 @@ impl App {
             credit_secs: o.credit_secs,
             build_ms: 0.0,
             fx: o.fx,
-            fx_saved: if o.fx == Fx::CLASSIC { Fx::V2 } else { o.fx },
+            fx_saved: if o.fx.classic() { Fx::V2 } else { o.fx },
             look: Look::default(),
             supersample,
             exposure: 0.0,
@@ -395,7 +399,7 @@ impl App {
         let (bw, bh) = (self.r.gpu.bw, self.r.gpu.bh);
         let mid = self.show.samples(n, shutter, bw, bh, &self.look, &mut self.samples);
         self.build_ms += (t_build.elapsed().as_secs_f64() * 1000.0 - self.build_ms) * 0.1;
-        self.r.gpu.dither = self.fx != Fx::CLASSIC;
+        self.r.gpu.dither = !self.fx.classic();
         let mut tone = tone_of(&mid);
         // the music's brightness, on top of auto-levels (which leaves it out
         // of what it steers): louder is brighter, each beat a flash; the
@@ -638,17 +642,18 @@ impl App {
         want[STATS] = up;
         want[CONTROLS] = up;
         want[TIP] = up && self.hover.is_some();
-        // the optimizer's progress and result, then whatever was said last
+        // whatever was said last, else (unless hidden) the optimizer's progress or result
         let told = self
-            .opt
+            .note
             .as_ref()
-            .map(|o| {
+            .filter(|n| now < n.1)
+            .map(|n| n.0.clone())
+            .or(self.opt.as_ref().filter(|_| self.hud).map(|o| {
                 let fps = (self.frame - o.frame0) as f64 / o.t0.elapsed().as_secs_f64().max(0.1);
                 let what = o.step.map_or("measuring".to_string(), |i| format!("trying {}", OPT_STEPS[i]));
                 format!("Optimizing for {:.0} fps: {what}, {fps:.0} fps", 1.0 / self.period)
-            })
-            .or(self.note.as_ref().filter(|n| now < n.1).map(|n| n.0.clone()))
-            .or(self.opt_note.as_ref().filter(|n| n.1.elapsed().as_secs() < 6).map(|n| n.0.clone()));
+            }))
+            .or(self.opt_note.as_ref().filter(|n| self.hud && n.1.elapsed().as_secs() < 6).map(|n| n.0.clone()));
         want[NOTE] = told.is_some();
         want[REC] = self.rec.is_some();
         for (f, w) in self.fades.iter_mut().zip(want) {
@@ -671,7 +676,10 @@ impl App {
             // the credit whole, on two lines where it is narrow
             let parts = credit_parts(&st.name, &st.nick, st.nc);
             let parts = if narrow { parts } else { vec![parts.join("  \u{b7}  ")] };
-            lines.extend(parts.into_iter().map(|p| Line::new(12.5, false, p, hud::SOFT)));
+            let room = if narrow { w - 2.0 * m } else { 0.62 * w };
+            for p in parts {
+                lines.extend(hud::wrap(&p, 12.5, u, room).into_iter().map(|l| Line::new(12.5, false, l, hud::SOFT)));
+            }
             lines.push(Line::new(12.5, false, self.phase(&st).join("  \u{b7}  "), hud::FAINT));
             self.lay(TITLE, &size, &lines, u, if narrow { w - 2.0 * m } else { 0.62 * w }, None, |_| (m, m));
         }
@@ -787,7 +795,7 @@ impl App {
     fn control_rows(&self) -> Vec<(&'static str, Vec<Item>)> {
         use crate::music::GENRES;
         let f = &self.fx;
-        let classic = *f == Fx::CLASSIC;
+        let classic = f.classic();
         let lines = |n: u32| self.fixed.is_none() && self.rh == n;
         let genre = |g: usize| GENRES[g].to_lowercase();
         let mut sound = vec![
@@ -905,6 +913,10 @@ impl App {
             match ev.kind {
                 sdl::SDL_QUIT => return false,
                 sdl::SDL_WINDOWEVENT if ev.window_event() == sdl::SDL_WINDOWEVENT_SIZE_CHANGED => self.fit(),
+                // the pointer out of the window rests on nothing
+                sdl::SDL_WINDOWEVENT if ev.window_event() == sdl::SDL_WINDOWEVENT_LEAVE => {
+                    (self.mouse, self.hover, self.hud_dirty) = (None, None, true);
+                }
                 sdl::SDL_MOUSEMOTION => {
                     let p = self.to_drawable(ev.mouse_xy());
                     self.mouse_moved(p);
@@ -962,6 +974,7 @@ impl App {
         let (dw, dh) = self.win.drawable_size();
         let (rw, rh) = self.fixed.unwrap_or_else(|| render_size(dw, dh, self.scale));
         self.set_render(rw, rh);
+        self.hud_dirty = true;
         if let Some(hz) = self.win.refresh_hz() {
             self.period = 1.0 / hz;
         }
@@ -1211,8 +1224,10 @@ impl App {
 
     /// A key, in the window or from --keys: false to quit.
     pub fn key(&mut self, c: char) -> bool {
+        let before = self.note.as_ref().map(|n| n.1);
         let go = self.act(c);
-        if go {
+        // unless the key had something of its own to tell (a recording ended)
+        if go && self.note.as_ref().map(|n| n.1) == before {
             self.say(c);
         }
         go
@@ -1236,9 +1251,13 @@ impl App {
             'm' => self.show.mutate_next(),
             'p' => self.paused = !self.paused,
             'b' => self.blur = !self.blur,
-            'h' => self.hud = !self.hud,
+            'h' => {
+                self.hud = !self.hud;
+                self.ui_until = Instant::now() + Duration::from_secs_f32(STAY);
+            }
+            // from hidden, up to stay
             '\t' => {
-                self.pinned = !self.pinned;
+                self.pinned = !self.pinned || !self.hud;
                 self.hud = true;
             }
             'c' => {
@@ -1259,14 +1278,14 @@ impl App {
             }
             // v2's effects
             'v' => {
-                if self.fx == Fx::CLASSIC {
+                if self.fx.classic() {
                     self.fx = self.fx_saved;
                 } else {
                     self.fx_saved = self.fx;
                     self.fx = Fx::CLASSIC;
                 }
                 // classic breeds from flam3's variations alone
-                self.show.flock.lock().unwrap().new_variations = self.fx != Fx::CLASSIC;
+                self.show.flock.lock().unwrap().new_variations = !self.fx.classic();
             }
             'o' => self.fx.glow = next(self.fx.glow, 4),
             't' => self.fx.trails = next(self.fx.trails, 3),
@@ -1473,8 +1492,12 @@ fn stamp_credit(rgb: &mut [u8], w: usize, h: usize, name: &str, nick: &str, nc: 
     if name.contains("electricsheep.") {
         lines.push(Line::new(15.0, true, name, hud::BRIGHT));
     }
-    lines.extend(credit_parts(name, nick, nc).into_iter().map(|p| Line::new(12.5, false, p, hud::SOFT)));
-    let card = hud::text_card(&lines, u, w as f32 - 24.0 * u, None);
+    // every word of it: wrapped to the frame, never cut
+    let room = w as f32 - 24.0 * u;
+    for p in credit_parts(name, nick, nc) {
+        lines.extend(hud::wrap(&p, 12.5, u, room).into_iter().map(|l| Line::new(12.5, false, l, hud::SOFT)));
+    }
+    let card = hud::text_card(&lines, u, room, None);
     // at the bottom left
     let m = (12.0 * u) as usize;
     let (x0, y0) = (m, h.saturating_sub(card.h as usize + m));

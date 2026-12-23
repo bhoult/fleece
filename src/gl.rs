@@ -53,6 +53,7 @@ gl_fns! {
     glDisable(cap: GLenum);
     glBlendFunc(s: GLenum, d: GLenum);
     glFinish();
+    glCopyNamedBufferSubData(from: GLuint, to: GLuint, at: GLintptr, into: GLintptr, n: GLsizeiptr);
     glFlush();
     glCreateShader(kind: GLenum) -> GLuint;
     glShaderSource(s: GLuint, n: GLsizei, src: *const *const c_char, len: *const GLint);

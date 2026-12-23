@@ -211,6 +211,9 @@ pub struct Gpu {
     pub glow: f32,
     /// the most light the glow adds (luma, approached softly; 0: no limit)
     pub glow_cap: f32,
+    /// the brightness counts as finish.comp makes them (video memory), and
+    /// the copies read back
+    counts: GLuint,
     stats: [GLuint; STATS_RING],
     stats_ptr: [*const u32; STATS_RING],
     stats_fence: [GLsync; STATS_RING],
@@ -335,6 +338,7 @@ impl Gpu {
             dither: false,
             glow: 0.0,
             glow_cap: 0.0,
+            counts: 0,
             stats: [0; STATS_RING],
             stats_ptr: [std::ptr::null(); STATS_RING],
             stats_fence: [std::ptr::null(); STATS_RING],
@@ -389,6 +393,8 @@ impl Gpu {
             gl.glNamedBufferStorage(g.knorm, 1024 * 4, norm.as_ptr() as *const c_void, 0);
             // the brightness counts, read back a couple of frames late
             let flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+            gl.glCreateBuffers(1, &mut g.counts);
+            gl.glNamedBufferStorage(g.counts, 66 * 4, std::ptr::null(), 0);
             gl.glCreateBuffers(STATS_RING as i32, g.stats.as_mut_ptr());
             for i in 0..STATS_RING {
                 gl.glNamedBufferStorage(g.stats[i], 66 * 4, std::ptr::null(), flags | GL_CLIENT_STORAGE_BIT | GL_DYNAMIC_STORAGE_BIT);
@@ -718,8 +724,8 @@ impl Gpu {
             gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
             let zero = 0u32;
             gl.glClearNamedBufferData(self.hist, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero as *const u32 as _);
+            // merge.comp cleared the CPU's as it read it
             if let Some(i) = cpu {
-                gl.glClearNamedBufferData(self.cpu[i], GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero as *const u32 as _);
                 if !self.fence[i].is_null() {
                     gl.glDeleteSync(self.fence[i]);
                 }
@@ -750,7 +756,7 @@ impl Gpu {
             let (fw, filt) = spatial_filter(self.os, t.filter);
             let si = self.stats_frame % STATS_RING;
             let zero = 0u32;
-            gl.glClearNamedBufferData(self.stats[si], GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero as *const u32 as _);
+            gl.glClearNamedBufferData(self.counts, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero as *const u32 as _);
             gl.glUseProgram(self.p_finish);
             let (p, l) = (self.p_finish, &self.loc.fi);
             gl.glProgramUniform2i(p, l[0], self.w as i32, self.h as i32);
@@ -766,9 +772,11 @@ impl Gpu {
             gl.glProgramUniform1f(p, l[10], t.exposure);
             gl.glBindTextureUnit(0, self.dens);
             gl.glBindImageTexture(1, self.out, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA16F);
-            gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, self.stats[si]);
+            gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, self.counts);
             gl.glDispatchCompute(self.w.div_ceil(16), self.h.div_ceil(16), 1);
             gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            // atomics over the bus are slow: counted in video memory, then copied
+            gl.glCopyNamedBufferSubData(self.counts, self.stats[si], 0, 0, 66 * 4);
             if !self.stats_fence[si].is_null() {
                 gl.glDeleteSync(self.stats_fence[si]);
             }

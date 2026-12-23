@@ -50,7 +50,8 @@ void main() {
         o = texture(tex, uv) * u_alpha;
     } else if (u_mode == 0) {
         vec2 k = u_out / vec2(textureSize(tex, 0));
-        vec3 c = k.x > 1.001 ? enlarge(uv) : k.x < 0.999 ? shrink(uv) : texture(tex, uv).rgb;
+        // classic (undithered) as it was: bilinear
+        vec3 c = u_dither == 0.0 ? texture(tex, uv).rgb : k.x > 1.001 ? enlarge(uv) : k.x < 0.999 ? shrink(uv) : texture(tex, uv).rgb;
         o = vec4(dithered(c), 1.0);
     } else {
         // the light of the picture's edge on the wall beside it: mirrored

@@ -222,6 +222,24 @@ impl Line {
     }
 }
 
+/// `text` in lines that fit whole on a card `max_w` wide (see text_card), at
+/// `size` and scale `u`.
+pub fn wrap(text: &str, size: f32, u: f32, max_w: f32) -> Vec<String> {
+    let t = Type::new(size * u, false);
+    let room = max_w - 28.0 * u;
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match out.last_mut() {
+            Some(l) if t.width(l) + t.width(" ") + t.width(word) <= room => {
+                l.push(' ');
+                l.push_str(word);
+            }
+            _ => out.push(word.into()),
+        }
+    }
+    out
+}
+
 /// A card of lines at scale `u`, no wider than `max_w`; `icon` before the
 /// first line (the red dot of a recording).
 pub fn text_card(lines: &[Line], u: f32, max_w: f32, icon: Option<Icon>) -> Card {
@@ -419,6 +437,17 @@ mod tests {
         let c = controls(&rows(), 1.0, 190.0, None);
         assert!(c.buttons[3].y0 > c.buttons[2].y0);
         assert!(c.w <= 200);
+    }
+
+    #[test]
+    fn a_credit_wraps_whole() {
+        let text = "Artwork by Scott Draves and the Electric Sheep \u{b7} CC BY \u{b7} design by someone";
+        for w in [150.0, 216.0, 256.0, 800.0] {
+            let lines = wrap(text, 12.5, 0.8, w);
+            assert_eq!(lines.join(" "), text);
+            let t = Type::new(10.0, false);
+            assert!(lines.iter().all(|l| t.width(l) <= w - 22.0));
+        }
     }
 
     #[test]
