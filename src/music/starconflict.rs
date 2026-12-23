@@ -1,5 +1,5 @@
 //! STARCONFLICT: a space-opera film score in John Williams's manner, its tunes,
-//! fanfares and progressions fleece's own (none of the films'): brass
+//! fanfares and progressions the composer's own (none of the films'): brass
 //! fanfares in fourths and fifths over string ostinatos, a heroic march with
 //! triplet pickups and a lyrical second theme on the strings with a horn
 //! answering, a dark minor march on low brass over timpani and choir, and a
@@ -55,7 +55,7 @@ pub(super) struct SwPart {
 }
 
 /// A Starconflict piece's state.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct StarConflict {
     /// 16ths a bar (the section's usual) and a beat, the meter's name
     pub(super) bar_steps: u32,
@@ -78,9 +78,17 @@ pub(super) struct StarConflict {
     ost: u8,
     /// the brass's chord last time (voice leading)
     brass_v: Vec<i32>,
+    /// written with more variety (`Opts::varied`): the theme and the second
+    /// as this section states them (a bar moved; empty: as they are)
+    var: [Vec<Tn>; 2],
 }
 
 impl StarConflict {
+    /// The theme `k` as this section states it.
+    fn theme_now(&self, k: usize) -> &Vec<Tn> {
+        if self.var[k].is_empty() { &self.themes[k] } else { &self.var[k] }
+    }
+
     /// The 16ths in bar `k` of the section (the parent's bar_steps()).
     pub(super) fn bs_at(&self, k: u32) -> u32 {
         self.bars.get(k as usize).copied().unwrap_or(self.bar_steps).max(1)
@@ -373,7 +381,7 @@ fn sw_violins_spic(r: &mut Rng) -> Patch {
     rec(sw_spic_synth(r), multi_or("violins", "stac", "Strings Pizzicato"), 72.0)
 }
 
-fn sw_violas_spic(r: &mut Rng) -> Patch {
+pub(super) fn sw_violas_spic(r: &mut Rng) -> Patch {
     rec(sw_spic_synth(r), multi_or("violas", "stac", "Viola"), 62.0)
 }
 
@@ -389,11 +397,11 @@ pub(super) fn sw_tremolo(r: &mut Rng) -> Patch {
 }
 
 /// The string ensemble held (the SoundFont's two, the fast one brighter).
-fn sw_ensemble(r: &mut Rng) -> Patch {
+pub(super) fn sw_ensemble(r: &mut Rng) -> Patch {
     rec(sw_strings_synth(r), samples::gm("Strings Fast"), 62.0)
 }
 
-fn sw_violas(r: &mut Rng) -> Patch {
+pub(super) fn sw_violas(r: &mut Rng) -> Patch {
     rec(sw_low_strings_synth(r), multi_or("violas", "sus", "Viola"), 62.0)
 }
 
@@ -402,7 +410,7 @@ pub(super) fn sw_cellos(r: &mut Rng) -> Patch {
     rec(sw_low_strings_synth(r), multi_or("cellos", "auto", "Cello"), 48.0)
 }
 
-fn sw_contrabass(r: &mut Rng) -> Patch {
+pub(super) fn sw_contrabass(r: &mut Rng) -> Patch {
     let p = Patch { cutoff: 900.0, keytrack: 1.0, ..sw_low_strings_synth(r) };
     rec(p, multi_or("contrabass", "sus", "Contrabass"), 40.0)
 }
@@ -412,16 +420,16 @@ fn sw_brass_synth(r: &mut Rng) -> Patch {
 }
 
 /// The brass section held (the SoundFont's), the horns' section.
-fn sw_brass(r: &mut Rng) -> Patch {
+pub(super) fn sw_brass(r: &mut Rng) -> Patch {
     rec(sw_brass_synth(r), samples::gm("Brass Section"), 60.0)
 }
 
-fn sw_horns(r: &mut Rng) -> Patch {
+pub(super) fn sw_horns(r: &mut Rng) -> Patch {
     rec(sw_brass_synth(r), samples::gm("French Horns"), 58.0)
 }
 
 /// The low brass's chords: trombones (CC0).
-fn sw_trombones(r: &mut Rng) -> Patch {
+pub(super) fn sw_trombones(r: &mut Rng) -> Patch {
     let p = Patch { unison: 2, detune: 6.0, width: 0.4, ..trombone_synth(r) };
     rec(p, multi_or("trombone", "sus", "Trombone"), 52.0)
 }
@@ -438,11 +446,11 @@ fn sw_oboe_synth(r: &mut Rng) -> Patch {
     }
 }
 
-fn sw_oboe(r: &mut Rng) -> Patch {
+pub(super) fn sw_oboe(r: &mut Rng) -> Patch {
     rec(sw_oboe_synth(r), multi_or("oboe", "auto", "Oboe"), 72.0)
 }
 
-fn sw_bassoon(r: &mut Rng) -> Patch {
+pub(super) fn sw_bassoon(r: &mut Rng) -> Patch {
     let p = Patch { vowel: 4, cutoff: r.range(900.0, 1200.0), ..sw_oboe_synth(r) };
     rec(p, multi_or("bassoon", "auto", "Bassoon"), 48.0)
 }
@@ -524,7 +532,7 @@ pub(super) fn sw_kit_snare_synth(r: &mut Rng) -> Vec<DrumPatch> {
 }
 
 /// The concert snare (CC0, six layers), or the field drum's (the western's).
-fn sw_kit_snare(r: &mut Rng) -> Vec<DrumPatch> {
+pub(super) fn sw_kit_snare(r: &mut Rng) -> Vec<DrumPatch> {
     let id = samples::multi("snare", "hit").or_else(|| samples::drum("Orchestra Kit", 38));
     rec_kit(sw_kit_snare_synth(r), &[id, id])
 }
@@ -548,7 +556,7 @@ fn sw_kit_triangle_synth(r: &mut Rng) -> Vec<DrumPatch> {
     vec![DrumPatch { f1: t.f0, ..t }]
 }
 
-fn sw_kit_triangle(r: &mut Rng) -> Vec<DrumPatch> {
+pub(super) fn sw_kit_triangle(r: &mut Rng) -> Vec<DrumPatch> {
     rec_kit(sw_kit_triangle_synth(r), &[samples::multi("triangle", "hit")])
 }
 
@@ -588,7 +596,7 @@ pub(super) fn sw_kit_cymbals_synth(r: &mut Rng) -> Vec<DrumPatch> {
 }
 
 /// The clash cymbals, the suspended cymbal's swells, the gong (CC0).
-fn sw_kit_cymbals(r: &mut Rng) -> Vec<DrumPatch> {
+pub(super) fn sw_kit_cymbals(r: &mut Rng) -> Vec<DrumPatch> {
     let v = sw_kit_cymbals_synth(r);
     let swell = |a: &str| samples::multi("cymbal", a).or_else(|| samples::gm("Reverse Cymbal"));
     let mut k = rec_kit(
@@ -801,6 +809,9 @@ fn sw_sounds(r: &mut Rng, s: &mut Synth, style: u8) {
     s.fx.wind_to = 0.0;
     s.fx.rain_to = 0.0;
     s.m.gain = 1.6;
+    // the highs down: an orchestra in a hall keeps a twentieth of its energy
+    // above 2 kHz, against our brass's and cymbals' tenth
+    s.m.set_tilt(0.0, -4.0);
     s.m.target = 0.2;
 }
 
@@ -916,6 +927,7 @@ impl Song {
             tonic,
             ost: r.below(3) as u8,
             brass_v: Vec::new(),
+            var: [Vec::new(), Vec::new()],
         };
         sw_sounds(r, s, style);
         self.band = band_starconflict(r, s, style);
@@ -936,6 +948,12 @@ impl Song {
             _ => 0,
         };
         self.prog = self.sw.progs[which].clone();
+        self.sw.var = [Vec::new(), Vec::new()];
+        if self.opts.varied && p.rep >= 1 && matches!(p.part, SP_THEME | SP_LOVE) && self.rng.chance(0.7) {
+            // a theme stated again: a bar of it moved a step or two
+            let k = (p.part == SP_LOVE) as usize;
+            self.sw.var[k] = moved_bar(&mut self.rng, &self.sw.themes[k], bs as f32, self.mode);
+        }
         let mut bars = vec![bs; sec.bars as usize];
         if self.sw.style == SWS_BATTLE && matches!(p.part, SP_SEQ | SP_THEME) {
             for k in (7..sec.bars as usize).step_by(8) {
@@ -1225,7 +1243,7 @@ impl Song {
                 }
                 // the tune harmonised: each of its notes of an eighth or more
                 // with the chord's tones under it
-                let th = &self.sw.themes[(p.part == SP_SEQ) as usize];
+                let th = self.sw.theme_now((p.part == SP_SEQ) as usize);
                 let tb = (th.len() > 0) as u32
                     * (th.last().map_or(1.0, |n| n.st / self.sw.bar_steps as f32).floor() as u32 + 1);
                 let fb = self.sw.bar_steps as f32;
@@ -1282,7 +1300,7 @@ impl Song {
                 (v, 0, 0.9)
             }
             _ => {
-                let th = &self.sw.themes[matches!(p.part, SP_LOVE | SP_MYSTERY | SP_SEQ) as usize];
+                let th = self.sw.theme_now(matches!(p.part, SP_LOVE | SP_MYSTERY | SP_SEQ) as usize);
                 let tb = th.last().map_or(1.0, |n| (n.st / fb).floor() + 1.0) as u32;
                 let bar = (i % tb.max(1)) as f32;
                 // the mystery: the second theme's first and fifth bars, alone

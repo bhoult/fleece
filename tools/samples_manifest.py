@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Builds fleece's multi-sample directory from the CC0 Versilian libraries.
+"""Builds fleece's multi-sample directory from the CC0 Versilian, Karoryfer and FreePats libraries.
 
 Called by tools/get-samples.sh; Python standard library only, plus ffmpeg/ffprobe.
 
   samples_manifest.py repos                  print "name<TAB>url<TAB>commit" per source
   samples_manifest.py folders NAME           print the folders to check out from source NAME
+  samples_manifest.py archives               print "name<TAB>url<TAB>bytes<TAB>sha256" per archive
+  samples_manifest.py extract ZIP SRC NAME   unpack what is taken from archive NAME (its ZIP)
+                                             into SRC/NAME, what is there and whole kept
   samples_manifest.py uptodate DEST          exit 0 if DEST's multi/ was built by this exact
                                              selection and its files are all there
   samples_manifest.py build SRC DEST         convert SRC/<source>/... into DEST/multi, and write
@@ -37,12 +40,20 @@ import subprocess
 import sys
 import time
 import wave
+import zipfile
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 
 REPOS = {
     "VSCO-2-CE": ("https://github.com/sgossner/VSCO-2-CE", "440300901dfe9275fd84e0b7763af1f8443ae62e"),
     "VCSL": ("https://github.com/sgossner/VCSL", "c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e"),
+    # FreePats' electric guitar FSBS, through an amplifier (2026-11-12): its releases are .7z, so
+    # the repository itself (the same files, as FLAC), at the commit of its 2022-09-11 release
+    "FSBS-dist1": ("https://github.com/freepats/electric-guitar-FSBS-dist1",
+                   "bbae17f0ad16f5edd7ec22178d181f3e3f6696fa"),
+    # FreePats' Spanish classical guitar (its v1.0.0, 2019-06-18)
+    "Spanish-Classical-Guitar": ("https://github.com/freepats/spanish-classical-guitar",
+                                 "6f4eb1b092acc88f5448cea1a0001bd07b971af8"),
 }
 
 RATE = 48000
@@ -494,8 +505,210 @@ RING_SECONDS = 10.0
 MAX_SECONDS.update({"ring": RING_SECONDS, "clash": 4.0, "open": 2.5, "tumba": 2.5, "quinto": 2.0})
 # -- end indonesian / celtic
 
-UNPITCHED_NAMES = {u[0] for u in UNPITCHED}
-LICENSE_FILES = {"VSCO-2-CE": ["LICENSE", "README.md", "Readme.txt"], "VCSL": ["LICENSE", "README.md"]}
+# -- the band (2026-11-06): Karoryfer Samples' CC0 drum kit and electric basses, from release zips
+# (the SoundFont's band instruments read as a sound chip's to the taggers: tools/validate). The
+# archives: name -> (url, bytes, sha256, the folders taken from it, its licence files).
+ARCHIVES = {
+    "Big-Rusty-Drums": (
+        "https://github.com/sfzinstruments/karoryfer.big-rusty-drums/releases/download/v1.100/Big_Rusty_Drums_1100.zip",
+        619600370, "d4a9990acd19376d91ce446dae415c81428728b5adebb6a88eddbb3a6aac8744",
+        ["Samples/kick_24/kick", "Samples/snare_14/center", "Samples/snare_14/sidestick",
+         "Samples/hihat_14/cl", "Samples/hihat_14/chik", "Samples/hihat_14/open", "Samples/tom_14/center",
+         "Samples/tom_15/center", "Samples/tom_18/center", "Samples/tom_22/center", "Samples/crash_17/cr",
+         "Samples/ride_22/rd", "Samples/ride_22/bl"],
+        ["LICENSE"]),
+    "Black-And-Blue-Basses": (
+        "https://github.com/sfzinstruments/karoryfer.black-and-blue-basses/releases/download/v1.002/"
+        "Black_And_Blue_Basses_1002.zip",
+        1008690586, "cf77fc782abf996826fe75cfd948d356968de7c8b967c471c6a433835d2b4f55",
+        ["Samples/darkblack/reg", "Samples/babyblue/reg"],
+        ["license"]),
+    # -- the guitars and the upright bass (2026-11-12): three more of Karoryfer's (a zip that
+    # keeps everything in a folder of its own names it in the folders taken and the licence files)
+    "Black-And-Green-Guitars": (
+        "https://github.com/sfzinstruments/karoryfer.black-and-green-guitars/releases/download/v1.000/"
+        "Karoryfer_Black_And_Green_Guitars_1000.zip",
+        481838512, "ba95221d32fb6386c5d0a0799b93904fd55520aca017c5f121da290075c140c0",
+        ["Samples/green/ord", "Samples/green/stac"],
+        ["LICENSE", "readme.txt"]),
+    "Meatbass": (
+        "https://github.com/sfzinstruments/karoryfer.meatbass/releases/download/v1.001/Karoryfer.Meatbass.v1.001.zip",
+        255425351, "bc053061d4f39fb76ba56bc1f323efa228d1f63757c331738812479bcf04fe96",
+        ["Meatbass/Samples/pizz"],
+        ["Meatbass/LICENSE", "Meatbass/readme.txt"]),
+    "Shinyguitar": (
+        "https://github.com/sfzinstruments/karoryfer.shinyguitar/releases/download/v1.002/"
+        "Karoryfer.Shinyguitar.v1.002.zip",
+        368411844, "23cf4030cbf9ce9e2c84d7cbb1c022fbca124bfff0ad118a14eda7cf6c921d7b",
+        ["Shinyguitar/Samples/acoustic"],
+        ["Shinyguitar/LICENSE", "Shinyguitar/readme.txt"]),
+}
+# Karoryfer's plucked instruments, their notes named in lower case with flats, between underscores
+# or at the name's start (darkblack_e2_mf_rr1.wav, eb1_vl2_rr3.wav): (instrument, articulation,
+# archive, folder, layers, semitones added to the named note, the notes taken: None for all, or
+# (a root, a step) for every step-th semitone from that root). Plucked: no loop, a note rings and
+# dies as recorded.
+#
+# The basses: the fingered hollowbody (darkblack: every note B0-E4, mp and f of its four dynamics,
+# two of its four round robins) and the picked solidbody (babyblue: f and ff, two each). Their
+# files name each note an octave above its sound (darkblack_e2_mf_rr1.wav sounds E1, 41.2 Hz).
+#
+# The clean electric guitar: the green hollowbody (a Gretsch Anniversary), named an octave above
+# its sound as the basses are; every other semitone of its E2-D6 (a tone apart: a note at most a
+# semitone from its recording), mf and f of its three dynamics, two takes each (p left out: its
+# high notes are 20-38 dB under f's, their peaks at -40 to -54 dBFS, past what a trim may raise).
+# Its staccato notes, damped as they are played, stand in for a guitar muted at the bridge: one
+# dynamic, all four takes (a chugged part repeats a note), a tone apart.
+#
+# The upright bass (Meatbass: a 1958 double bass in fifths, pizzicato): its 14 notes A0-C4, a
+# minor third apart and named as they sound, the two softer of its four dynamics, two takes each.
+# Its harder ones (vl3 and vl4, the string snapping) left out: with all four, as its own program
+# maps them, the taggers of tools/validate gave the styles it plays in 1.2 to 2.7 times the
+# Chiptune score they had with the orchestra's contrabass; with the softer two, 0.9 to 2.
+#
+# The acoustic guitar (Shinyguitar's microphone: an archtop, picked): its 17 notes Db2-C6, a
+# minor third apart and named as they sound; three of its four dynamics (vl2 and vl3 two takes,
+# vl4 one; vl1, softer than a strummed part plays, left out).
+LOWER_NOTE_RE = re.compile(r"(?:^|_)([a-g])(b?)(\d)_")
+PLUCKED = [
+    ("bass_finger", "pluck", "Black-And-Blue-Basses", "Samples/darkblack/reg",
+     [("mp", r"_mp_rr[12]\.wav$"), ("f", r"_f_rr[12]\.wav$")], -12, None),
+    ("bass_pick", "pluck", "Black-And-Blue-Basses", "Samples/babyblue/reg",
+     [("f", r"_f_rr[12]\.wav$"), ("ff", r"_ff_rr[12]\.wav$")], -12, None),
+    ("guitar_clean", "pluck", "Black-And-Green-Guitars", "Samples/green/ord",
+     [("mf", r"_mf_rr[12]\.wav$"), ("f", r"_f_rr[12]\.wav$")], -12, (40, 2)),
+    ("guitar_mute", "pluck", "Black-And-Green-Guitars", "Samples/green/stac",
+     [("mf", r"_rr[1-4]\.wav$")], -12, (40, 2)),
+    ("bass_upright", "pluck", "Meatbass", "Meatbass/Samples/pizz",
+     [("vl1", r"_vl1_rr[12]\.wav$"), ("vl2", r"_vl2_rr[12]\.wav$")], 0, None),
+    ("guitar_steel", "pluck", "Shinyguitar", "Shinyguitar/Samples/acoustic",
+     [("vl2", r"_vl2_rr[12]_1\.wav$"), ("vl3", r"_vl3_rr[12]_1\.wav$"), ("vl4", r"_vl4_rr1_1\.wav$")], 0, None),
+]
+# FreePats' electric guitar FSBS dist1 (a Fender's bridge pickups, recorded direct, then through
+# an amplifier and effects): 19 notes C2-C#6, two to five semitones apart, named as they sound; a
+# soft and a hard dynamic for 13 of them and one for six of the top eight (lent to both), two of
+# its four takes; its stereo (an effect's, 10-28 dB under its middle) folded to one channel. It
+# holds a note for seconds at one level (10-30 s recorded); taken as plucked, 4.5 s of each. Its
+# brighter twin, dist2, left out: as the distorted guitar it tripled the Chiptune score the
+# taggers of tools/validate gave the rock styles, where this one, for the distorted and the
+# overdriven guitar alike, doubled it and cut their Video game music score by a third.
+FSBS_ONE = r"^(G4|B4|F5|G#5|A#5|C#6)_"
+FSBS_LAYERS = [("soft", r"_soft_|" + FSBS_ONE), ("hard", r"_s\d_\d\d\.")]
+PITCHED += [
+    ("guitar_dist", "pluck", "FSBS-dist1", "samples/bridge", FSBS_LAYERS, r"_0[12]\.flac$"),
+]
+# FreePats' Spanish classical guitar (a nylon-strung guitar, one microphone, 2008; filtered for
+# its noise by its maker): one dynamic, one take, 39 notes E2-C6 named as they sound, a semitone
+# apart but for six. Its nine files under E2, below a guitar's range (stretched ones), left out.
+PITCHED += [
+    ("guitar_nylon", "pluck", "Spanish-Classical-Guitar", "samples", [("mf", r"")],
+     r"^(?!(?:G|G#|A|A#|B)1\.|(?:C|C#|D|D#)2\.)"),
+]
+ROOT_FIX_FOLDER.update({("FSBS-dist1", "samples/bridge"): 0, ("Spanish-Classical-Guitar", "samples"): 0})
+# The sets whose recordings' two channels are taken as one.
+MONO = {("guitar_dist", "pluck")}
+# Tuning by note: (source, folder) -> {the note as named: cents its files sound above it}, each
+# file lowered by that much when converted, as TUNE_FILE's are. A fretted string sounds sharp
+# when it is plucked hard and low on the neck, and these instruments were not tuned to the cent:
+# the green guitar's low strings 10-28 cents sharp and its top 10 flat, the upright bass's low
+# C 40-50 flat. Measured for every file taken (the autocorrelation's peak within a semitone of the
+# note's period, 0.12-0.7 s after the onset, with numpy outside this repository, 2026-11-12):
+# each note's median over its files, or each of its dynamics' where one lies more than 3 cents
+# from it; a file is then within 6 cents of its note.
+TUNE_NOTE = {
+    # (the electric basses, in the bank since 2026-11-06 as they were recorded: half their files
+    # more than 5 cents off, the picked one's low B to E 8-23 sharp and both 15-22 flat at the
+    # top; a file is now within 3.5 cents of its note)
+    ("Black-And-Blue-Basses", "Samples/babyblue/reg"): {
+        35: 8, 36: 19, 37: {"f": 17, "ff": 23}, 38: 12, 39: 13, 40: 8, 41: 10, 42: 10, 43: 10,
+        44: 5, 45: 3, 46: 2, 47: -1, 48: -3, 49: -1, 50: 0, 51: -3, 52: -4, 53: 2, 54: 3, 55: -1,
+        56: -3, 57: -5, 58: -5, 59: -10, 60: -4, 61: -7, 62: -10, 63: -12, 64: -15, 65: -14,
+        66: -19, 67: -4, 68: -4, 69: -7, 70: -8, 71: -11, 72: -14, 73: -15, 74: -18, 75: -17,
+    },
+    ("Black-And-Blue-Basses", "Samples/darkblack/reg"): {
+        35: 1, 36: {"f": 15, "mp": 2}, 37: {"f": 5, "mp": 0}, 38: 2, 39: {"f": 9, "mp": -2},
+        40: {"f": 7, "mp": 0}, 41: {"f": 11, "mp": 0}, 42: {"f": 10, "mp": 0},
+        43: {"f": 10, "mp": -1}, 44: {"f": 4, "mp": -3}, 45: {"f": 4, "mp": -5}, 46: 4,
+        47: {"f": 11, "mp": 1}, 48: 1, 49: {"f": 4, "mp": -2}, 50: {"f": 4, "mp": -3}, 51: 1, 52: 1,
+        53: -3, 54: -4, 55: -7, 56: 0, 57: -1, 58: {"f": 3, "mp": -2}, 59: -2, 60: -3, 61: -4,
+        62: -6, 63: -6, 64: -7, 65: -7, 66: -9, 67: -9, 68: -10, 69: -10, 70: -14, 71: -15, 72: -16,
+        73: -17, 74: -20, 75: -22, 76: -20,
+    },
+    ("Black-And-Green-Guitars", "Samples/green/ord"): {
+        52: 10, 54: 26, 56: 14, 58: 12, 60: 10, 62: 5, 64: 11, 66: 8, 68: 14, 70: 12, 72: 9, 74: 8,
+        76: 5, 78: 5, 80: 3, 82: 3, 84: -1, 86: -2, 88: -6, 90: -9, 92: -9, 94: -9, 96: -10,
+        98: -13,
+    },
+    # (damped notes: over 0.03-0.25 s after the onset)
+    ("Black-And-Green-Guitars", "Samples/green/stac"): {
+        52: 23, 54: 21, 56: 28, 58: 17, 60: 14, 62: 9, 64: 13, 66: 7, 68: 18, 70: 15, 72: 7, 74: 6,
+        76: 6, 78: 3, 80: 1, 82: 1, 84: 1, 86: -2, 88: -6, 90: -9, 92: -7, 94: -9, 96: -13, 98: -9,
+    },
+    ("FSBS-dist1", "samples/bridge"): {
+        36: {"hard": -6, "soft": 3}, 40: {"hard": 3, "soft": -9}, 41: -2,
+        45: {"hard": 2, "soft": -17}, 48: 0, 50: {"hard": 1, "soft": -4}, 52: 3, 55: -1, 59: 3,
+        61: 1, 64: -1, 67: 1, 71: 1, 72: 0, 74: 4, 77: 3, 80: 1, 82: 2, 85: -3,
+    },
+    # (a string plucked harder sounds sharper: by dynamic)
+    ("Meatbass", "Meatbass/Samples/pizz"): {
+        21: {"vl1": -10, "vl2": 13}, 24: {"vl1": -53, "vl2": -42}, 27: -21, 30: -4,
+        33: {"vl1": -5, "vl2": -1}, 36: {"vl1": -22, "vl2": -13}, 39: {"vl1": -8, "vl2": 1},
+        42: {"vl1": -1, "vl2": 3}, 45: {"vl1": 1, "vl2": -12}, 48: 2, 51: {"vl1": -16, "vl2": -10},
+        54: {"vl1": -12, "vl2": -5}, 57: {"vl1": -5, "vl2": -10}, 60: {"vl1": -22, "vl2": -16},
+    },
+    ("Spanish-Classical-Guitar", "samples"): {
+        40: 1, 41: 9, 43: 10, 45: 4, 47: 7, 48: 3, 50: 5, 52: 4, 53: 4, 54: 2, 55: 1, 56: 6, 57: 10,
+        58: 13, 59: 15, 60: 8, 61: 18, 62: 8, 63: 9, 64: 0, 65: 3, 66: 3, 67: 3, 69: 4, 70: 1, 71: 14,
+        72: 10, 73: 9, 74: 11, 75: 3, 76: 6, 77: -1, 78: 1, 79: -1, 80: -2, 81: 9, 82: 5, 83: 4, 84: 7,
+    },
+    ("Shinyguitar", "Shinyguitar/Samples/acoustic"): {
+        37: {"vl2": 3, "vl3": 9, "vl4": 15}, 40: {"vl2": -3, "vl3": 1, "vl4": 9}, 42: -1, 45: 4,
+        48: {"vl2": -7, "vl3": -4, "vl4": -3}, 51: -1, 54: 2, 57: -1, 60: 0, 63: 1, 66: 6,
+        69: {"vl2": -2, "vl3": 0, "vl4": 3}, 72: {"vl2": -1, "vl3": -4, "vl4": 4}, 75: 5, 78: 3,
+        81: 1, 84: -2,
+    },
+}
+# The kit: each hit's microphones mixed to one stereo file, as the kit's own default program
+# (Programs/01-full.sfz) mixes them: the close microphones at its levels and pans (a drummer's
+# view: the high tom left, the floor tom right), the overheads as recorded; a few of its velocity
+# layers, two round robins. Microphones: (subfolder, gain dB, pan -1..1, or None: as recorded).
+MICS_KICK = [("kick", 0.0, 0.0)]
+MICS_SNARE = [("btm", 0.0, 0.0), ("top", -8.0, 0.0), ("oh", -4.4, None)]
+MICS_HAT = [("cl", -3.1, 0.0), ("oh", -3.1, None)]
+MICS_TOM = {k: [("cl", 0.0, pan), ("oh", -3.1, None)]
+            for k, pan in (("hi", -0.67), ("mid", -0.36), ("lo", 0.38), ("floor", 0.69))}
+MICS_RIDE = [("cl", -12.4, 0.53), ("oh", -4.4, None)]
+MICS_CRASH = [("cl", -11.1, -0.52), ("oh", -3.1, None)]
+MIX_HEADROOM = 0.5   # each hit's mix scaled by this (its level is set after, by gain_db)
+# (articulation, archive, folder, microphones, the file name for a layer and round robin, the
+# layers, the round robins)
+KIT = [
+    ("kick", "Big-Rusty-Drums", "Samples/kick_24/kick", MICS_KICK, "k_vl%d_rr%d.flac", (2, 5, 8, 11, 14), (1, 2)),
+    ("snare", "Big-Rusty-Drums", "Samples/snare_14/center", MICS_SNARE, "sn_center_vl%d_rr%d.flac",
+     (2, 4, 6, 8, 10), (1, 2)),
+    ("stick", "Big-Rusty-Drums", "Samples/snare_14/sidestick", MICS_SNARE, "sn_ss_vl%d_rr%d.flac", (2, 4), (1, 2)),
+    ("hat", "Big-Rusty-Drums", "Samples/hihat_14/cl", MICS_HAT, "ht_cl_vl%d_rr%d.flac", (2, 4, 6), (1, 2)),
+    ("hat_pedal", "Big-Rusty-Drums", "Samples/hihat_14/chik", MICS_HAT, "ht_chik_vl%d_rr%d.flac", (2, 5), (1, 2)),
+    ("hat_open", "Big-Rusty-Drums", "Samples/hihat_14/open", MICS_HAT, "ht_open_vl%d_rr%d.flac", (2, 4, 6), (1, 2)),
+    ("tom_hi", "Big-Rusty-Drums", "Samples/tom_14/center", MICS_TOM["hi"], "t14_vl%d_rr%d.flac", (2, 4, 6), (1, 2)),
+    ("tom_mid", "Big-Rusty-Drums", "Samples/tom_15/center", MICS_TOM["mid"], "t15_vl%d_rr%d.flac", (2, 4, 7), (1, 2)),
+    ("tom_lo", "Big-Rusty-Drums", "Samples/tom_18/center", MICS_TOM["lo"], "t18_vl%d_rr%d.flac", (2, 5, 8), (1, 2)),
+    ("tom_floor", "Big-Rusty-Drums", "Samples/tom_22/center", MICS_TOM["floor"], "t22_vl%d_rr%d.flac", (2, 4, 7),
+     (1, 2)),
+    ("crash", "Big-Rusty-Drums", "Samples/crash_17/cr", MICS_CRASH, "cr_vl%d_rr%d.flac", (2, 4, 5), (1, 2)),
+    ("ride", "Big-Rusty-Drums", "Samples/ride_22/rd", MICS_RIDE, "rd_vl%d_rr%d.flac", (3, 6, 10), (1, 2)),
+    ("ride_bell", "Big-Rusty-Drums", "Samples/ride_22/bl", MICS_RIDE, "rd_bl_vl%d_rr%d.flac", (2, 4), (1, 2)),
+]
+MAX_SECONDS.update({"kick": 1.5, "snare": 2.0, "stick": 1.0, "hat": 1.2, "hat_pedal": 1.2, "hat_open": 3.0,
+                    "tom_hi": 2.5, "tom_mid": 2.5, "tom_lo": 3.0, "tom_floor": 3.0, "crash": 4.5, "ride": 4.0,
+                    "ride_bell": 4.0})
+KIT_NAMES = {"kit"}
+
+UNPITCHED_NAMES = {u[0] for u in UNPITCHED} | KIT_NAMES
+LICENSE_FILES = {"VSCO-2-CE": ["LICENSE", "README.md", "Readme.txt"], "VCSL": ["LICENSE", "README.md"],
+                 "FSBS-dist1": ["LICENSE.txt", "README.txt"],
+                 "Spanish-Classical-Guitar": ["LICENSE", "README.md"]}
+LICENSE_FILES.update({name: a[4] for name, a in ARCHIVES.items()})
 MUSESCORE_DOCS = ["MuseScore_General_License.md", "MuseScore_General_Readme.md"]
 
 NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
@@ -524,6 +737,20 @@ def vel_ranges(n):
     return [(round(128 * i / n), round(128 * (i + 1) / n) - 1) for i in range(n)]
 
 
+def tune_note(repo, folder, named, layer):
+    """The cents a set's files of the note `named`, in `layer`, sound above it (TUNE_NOTE): the
+    note's, or its layer's where the layers differ (a layer not listed: the middle of those that are)."""
+    c = TUNE_NOTE.get((repo, folder), {}).get(named, 0)
+    if isinstance(c, dict):
+        c = c.get(layer, sorted(c.values())[len(c) // 2])
+    return c
+
+
+def tune_cents():
+    """Every correction in TUNE_NOTE."""
+    return [x for t in TUNE_NOTE.values() for c in t.values() for x in (c.values() if isinstance(c, dict) else [c])]
+
+
 # --------------------------------------------------------------------------------------------
 def plan(src):
     """Every output file: dicts with instrument, articulation, root, layer, nlayers, rr, src."""
@@ -535,7 +762,7 @@ def plan(src):
         fix = ROOT_FIX_FOLDER[(repo, folder)]
         groups = {}
         for fn in sorted(os.listdir(d)):
-            if not fn.lower().endswith(".wav") or (keep and not re.search(keep, fn)):
+            if not fn.lower().endswith((".wav", ".flac")) or (keep and not re.search(keep, fn)):
                 continue
             if (repo, folder, fn) in EXCLUDE:
                 continue
@@ -557,7 +784,38 @@ def plan(src):
             for rr, (fn, named) in enumerate(files, 1):
                 out.append(dict(instrument=inst, articulation=art, root=root, layer=li, nlayers=len(layers),
                                 layer_name=layers[li][0], rr=rr, repo=repo, folder=folder, src=fn,
-                                named=note_name(named), pitched=True))
+                                named=note_name(named), named_midi=named, pitched=True))
+    for inst, art, repo, folder, layers, fix, every in PLUCKED:
+        d = os.path.join(src, repo, folder)
+        if not os.path.isdir(d):
+            die("missing source folder %s" % d)
+        groups = {}
+        for fn in sorted(os.listdir(d)):
+            li = [i for i, (_, rx) in enumerate(layers) if re.search(rx, fn)]
+            if not li:
+                continue
+            m = LOWER_NOTE_RE.search(fn)
+            if not m:
+                die("no note in %s/%s" % (folder, fn))
+            named = (int(m.group(3)) + 1) * 12 + "c d ef g a b".index(m.group(1)) - (1 if m.group(2) else 0)
+            # (every other note, or every third, of a set sampled closer than the budget takes)
+            if every and (named + fix - every[0]) % every[1] != 0:
+                continue
+            for i in li:
+                groups.setdefault((i, named + fix), []).append((fn, named))
+        if not groups:
+            die("nothing selected in %s" % folder)
+        for (li, root), files in sorted(groups.items()):
+            for rr, (fn, named) in enumerate(files, 1):
+                out.append(dict(instrument=inst, articulation=art, root=root, layer=li, nlayers=len(layers),
+                                layer_name=layers[li][0], rr=rr, repo=repo, folder=folder, src=fn,
+                                named=note_name(named), named_midi=named, pitched=True))
+    for art, repo, folder, mics, pattern, layers, rrs in KIT:
+        for li, vl in enumerate(layers):
+            for rr in rrs:
+                out.append(dict(instrument="kit", articulation=art, root=60, layer=li, nlayers=len(layers),
+                                layer_name="vl%d" % vl, rr=rr, repo=repo, folder=folder, src=pattern % (vl, rr),
+                                mics=mics, named="", pitched=False))
     for inst, art, repo, folder, layers in UNPITCHED:
         for li, files in enumerate(layers):
             for rr, fn in enumerate(files, 1):
@@ -592,8 +850,8 @@ def check_wav_header(path):
         h = f.read(64)
     if h.startswith(b"version https://git-lfs"):
         die("%s is a Git LFS pointer, not audio. Install git-lfs and run 'git lfs pull' in its clone." % path)
-    if h[:4] != b"RIFF" or h[8:12] != b"WAVE":
-        die("%s is not a RIFF/WAVE file" % path)
+    if not (h[:4] == b"RIFF" and h[8:12] == b"WAVE" or h[:4] == b"fLaC"):
+        die("%s is not a RIFF/WAVE or FLAC file" % path)
 
 
 RESAMPLER = None
@@ -609,9 +867,9 @@ def resampler():
     return RESAMPLER
 
 
-def decode(path, cents=0):
+def decode(path, cents=0, mono=False):
     """The file's audio as 48 kHz 16-bit interleaved samples: (array('h'), channels); lowered by
-    `cents` (played slower) when that is not 0."""
+    `cents` (played slower) when that is not 0; its two channels as one (their mean) for `mono`."""
     p = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
                         "stream=channels,sample_rate", "-of", "default=nw=1", "file:" + path],
                        capture_output=True, text=True)
@@ -623,6 +881,8 @@ def decode(path, cents=0):
     if cents:
         # (an integer rate: within 0.02 cents)
         af = "asetrate=%d," % round(int(info["sample_rate"]) * 2 ** (-cents / 1200.0)) + af
+    if mono and ch == 2:
+        af, ch = "pan=mono|c0=0.5*c0+0.5*c1," + af, 1
     p = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", "file:" + path, "-map", "0:a:0",
                         "-af", af,
                         "-ac", str(ch), "-ar", str(RATE), "-f", "s16le", "-c:a", "pcm_s16le", "-"],
@@ -634,6 +894,55 @@ def decode(path, cents=0):
     if sys.byteorder == "big":
         a.byteswap()
     return a, ch
+
+
+def channels_of(path):
+    p = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels",
+                        "-of", "default=nw=1:nk=1", "file:" + path], capture_output=True, text=True)
+    if p.returncode != 0 or not p.stdout.strip().isdigit():
+        die("ffprobe failed on %s: %s" % (path, p.stderr.strip()))
+    return int(p.stdout.strip())
+
+
+def decode_mix(parts):
+    """Microphones mixed to stereo, as 48 kHz 16-bit interleaved samples: (array('h'), 2). `parts`:
+    (path, gain dB, pan -1..1 for a mono microphone placed by constant power, or None: a stereo one
+    as recorded), the sum scaled by MIX_HEADROOM."""
+    args = ["ffmpeg", "-nostdin", "-v", "error"]
+    chains = []
+    for i, (path, db, pan) in enumerate(parts):
+        args += ["-i", "file:" + path]
+        g = 10 ** (db / 20) * MIX_HEADROOM
+        ch = channels_of(path)
+        if pan is None:
+            if ch == 1:
+                chains.append("[%d:a]pan=stereo|c0=%.6f*c0|c1=%.6f*c0[m%d]" % (i, g * 0.7071, g * 0.7071, i))
+            else:
+                chains.append("[%d:a]pan=stereo|c0=%.6f*c0|c1=%.6f*c1[m%d]" % (i, g, g, i))
+        else:
+            th = (pan + 1) * math.pi / 4
+            gl, gr = g * math.cos(th), g * math.sin(th)
+            if ch == 1:
+                chains.append("[%d:a]pan=stereo|c0=%.6f*c0|c1=%.6f*c0[m%d]" % (i, gl, gr, i))
+            else:
+                chains.append("[%d:a]pan=stereo|c0=%.6f*c0+%.6f*c1|c1=%.6f*c0+%.6f*c1[m%d]"
+                              % (i, gl / 2, gl / 2, gr / 2, gr / 2, i))
+    mix = "".join("[m%d]" % i for i in range(len(parts)))
+    chains.append("%samix=inputs=%d:normalize=0:duration=longest,aresample=%d:%sdither_method=triangular[out]"
+                  % (mix, len(parts), RATE, resampler()))
+    args += ["-filter_complex", ";".join(chains), "-map", "[out]", "-ac", "2", "-ar", str(RATE), "-f", "s16le",
+             "-c:a", "pcm_s16le", "-"]
+    p = subprocess.run(args, capture_output=True)
+    if p.returncode != 0:
+        die("ffmpeg could not mix %s: %s" % (parts[0][0], p.stderr.decode(errors="replace").strip()))
+    a = array("h")
+    a.frombytes(p.stdout[: len(p.stdout) // 4 * 4])
+    if sys.byteorder == "big":
+        a.byteswap()
+    clipped = sum(1 for x in a if x >= 32767 or x <= -32768)
+    if clipped > 4:
+        die("the mix of %s clips (%d samples): lower MIX_HEADROOM" % (parts[0][0], clipped))
+    return a, 2
 
 
 def peak_of(a):
@@ -671,10 +980,21 @@ def sumsq(a):
 
 
 def convert(job, src, stage):
-    path = os.path.join(src, job["repo"], job["folder"], job["src"])
-    check_wav_header(path)
-    key = (job["repo"], job["folder"], job["src"])
-    a, ch = decode(path, TUNE_FILE.get(key + (job["instrument"],), TUNE_FILE.get(key, 0)))
+    if job.get("mics"):
+        parts = [(os.path.join(src, job["repo"], job["folder"], sub, job["src"]), db, pan)
+                 for sub, db, pan in job["mics"]]
+        for part in parts:
+            check_wav_header(part[0])
+        path = parts[0][0]
+        a, ch = decode_mix(parts)
+    else:
+        path = os.path.join(src, job["repo"], job["folder"], job["src"])
+        check_wav_header(path)
+        key = (job["repo"], job["folder"], job["src"])
+        cents = TUNE_FILE.get(key + (job["instrument"],), TUNE_FILE.get(key))
+        if cents is None:
+            cents = tune_note(job["repo"], job["folder"], job.get("named_midi"), job["layer_name"])
+        a, ch = decode(path, cents, (job["instrument"], job["articulation"]) in MONO)
     frames = len(a) // ch
     pk = peak_of(a)
     if frames < 480 or pk < 64:
@@ -807,12 +1127,12 @@ def build(src, dest):
                 j["file"], j["repo"], j["folder"], j["src"], j["named"], j["root"],
                 note_name(j["root"]) if j["pitched"] else "", j["layer_name"], j["channels"], j["seconds"],
                 "yes" if j["capped"] else "no", j["rms_db"], j["peak_db"], j["k_db"], j["trim_db"]))
-    # licenses, copied verbatim
+    # licenses, copied verbatim (one folder a source, whatever folder its archive keeps them in)
     lic = os.path.join(stage, "licenses")
     for repo, files in LICENSE_FILES.items():
         os.makedirs(os.path.join(lic, repo), exist_ok=True)
         for fn in files:
-            shutil.copyfile(os.path.join(src, repo, fn), os.path.join(lic, repo, fn))
+            shutil.copyfile(os.path.join(src, repo, fn), os.path.join(lic, repo, os.path.basename(fn)))
     os.makedirs(os.path.join(lic, "MuseScore_General"), exist_ok=True)
     for fn in MUSESCORE_DOCS:
         shutil.copyfile(os.path.join(dest, fn), os.path.join(lic, "MuseScore_General", fn))
@@ -848,7 +1168,7 @@ def uptodate(dest):
             return False
     for repo, files in list(LICENSE_FILES.items()) + [("MuseScore_General", MUSESCORE_DOCS)]:
         for fn in files:
-            if not os.path.isfile(os.path.join(dest, "licenses", repo, fn)):
+            if not os.path.isfile(os.path.join(dest, "licenses", repo, os.path.basename(fn))):
                 return False
     for fn, size in st.get("files", {}).items():
         p = os.path.join(dest, fn)
@@ -885,7 +1205,12 @@ def sources_md(jobs, gains, dest):
              " and Ivy Audio / Simon Dalzell where applicable, and a link to the VSCO: CE homepage, and that the"
              " samples not be sold on their own; recorded by Sam Gossner and Simon Dalzell, cut by Elan Hickler"
              " / Soundemote."),
-            ("VCSL", "Versilian Community Sample Library (Versilian Studios)", "CC0 1.0 Universal (`LICENSE`).")):
+            ("VCSL", "Versilian Community Sample Library (Versilian Studios)", "CC0 1.0 Universal (`LICENSE`)."),
+            ("FSBS-dist1", "Electric Guitar FSBS, bridge pickups, dist1 (FreePats)",
+             "CC0 1.0 Universal (`LICENSE.txt`; its `README.txt`: \"Published under the terms of Creative Commons"
+             " CC0 public domain dedication\")."),
+            ("Spanish-Classical-Guitar", "Spanish Classical Guitar (FreePats)",
+             "CC0 1.0 Universal (`LICENSE`).")):
         url, commit = REPOS[repo]
         w("## %s\n" % title)
         w("- URL: %s" % url)
@@ -900,9 +1225,24 @@ def sources_md(jobs, gains, dest):
         for (folder, inst, art), n in sorted(seen.items()):
             w("  - `%s`: %s/%s, %d file%s" % (folder, inst, art, n, "" if n == 1 else "s"))
         w("")
+    for name, (url, size, sha, _, lic) in ARCHIVES.items():
+        w("## %s (Karoryfer Samples)\n" % name.replace("-", " "))
+        w("- URL: %s" % url)
+        w("- Size and sha256: %d bytes, `%s`" % (size, sha))
+        w("- License: CC0 1.0 Universal (`%s`)." % os.path.basename(lic[0]))
+        w("- Taken (folder: instrument/articulation, files):")
+        seen = {}
+        for j in jobs:
+            if j["repo"] == name:
+                k = (j["folder"], j["instrument"], j["articulation"])
+                seen[k] = seen.get(k, 0) + 1
+        for (folder, inst, art), n in sorted(seen.items()):
+            w("  - `%s`: %s/%s, %d file%s" % (folder, inst, art, n, "" if n == 1 else "s"))
+        w("")
     w("## Processing\n")
     w("- Decoded and resampled to 48 kHz with ffmpeg (soxr where available), 16-bit with triangular dither;"
-      " channels as recorded (stereo, but for the harmonica, recorded in mono).")
+      " channels as recorded (the Versilian libraries in stereo, but for the harmonica; Karoryfer's basses and"
+      " guitars in mono).")
     w("- Leading silence trimmed: the onset is the first sample within %g dB of the file's peak, and the file"
       " starts 1 ms before it (that 1 ms faded in)." % -ONSET_DB)
     w("- Tail cut at the end of the last 10 ms that reaches %g dB relative to the peak, with a 50 ms raised-cosine"
@@ -925,6 +1265,18 @@ def sources_md(jobs, gains, dest):
       " to note, and the player scales a note by its velocity already. A trim raises a file at most %g dB and"
       " lowers it at most %g dB; `sources.tsv` lists each file's level and trim."
       % (TARGET_DB, HELD_WINDOW, ", ".join(HELD), SHORT_WINDOW, LEVEL_BOOST, LEVEL_CUT))
+    w("- The kit: each hit's microphones (the same file name in each microphone's folder) mixed to stereo"
+      " with ffmpeg as the kit's default program mixes them, then scaled by %g; see `KIT` and `MICS_*` in"
+      " `tools/samples_manifest.py`." % MIX_HEADROOM)
+    w("- The basses and the green guitar: their files name each note an octave above its sound"
+      " (`darkblack_e2_mf_rr1.wav` sounds E1, 41.2 Hz), so 12 is taken from the named note; the upright bass's"
+      " and the acoustic guitar's are named as they sound.")
+    if TUNE_NOTE:
+        w("- Retuned by note (resampled, as above): the basses and the guitars, each note's files (a"
+          " dynamic's, where its dynamics differ) lowered by the cents they were measured to sound above it"
+          " (%d notes, %+d to %+d cents); see `TUNE_NOTE` in `tools/samples_manifest.py`."
+          % (sum(len(v) for v in TUNE_NOTE.values()), -max(tune_cents()), -min(tune_cents())))
+    w("- Two channels taken as one (their mean): %s." % ", ".join("%s/%s" % k for k in sorted(MONO)))
     w("- Octave fixes applied (folder: semitones added to the named note):")
     for (repo, folder), fix in sorted(ROOT_FIX_FOLDER.items()):
         w("  - %s `%s`: %+d" % (repo, folder, fix))
@@ -1022,11 +1374,41 @@ def summary(dest):
         sys.exit(1)
 
 
+def extract(zpath, src, name):
+    """Unpacks archive `name`'s taken folders and licence files from `zpath` into src/name (a file
+    there already, the same size, kept). Member names are checked: no absolute paths, no '..'."""
+    _, _, _, folders, lic = ARCHIVES[name]
+    dest = os.path.join(src, name)
+    n = 0
+    with zipfile.ZipFile(zpath) as z:
+        for info in z.infolist():
+            fn = info.filename
+            if info.is_dir() or not (fn in lic or any(fn.startswith(f + "/") for f in folders)):
+                continue
+            parts = fn.split("/")
+            if fn.startswith("/") or "\\" in fn or ".." in parts or any(not x for x in parts):
+                die("%s: a member's name is unsafe: %r" % (zpath, fn))
+            out = os.path.join(dest, *parts)
+            if os.path.isfile(out) and os.path.getsize(out) == info.file_size:
+                continue
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with z.open(info) as f, open(out + ".part", "wb") as g:
+                shutil.copyfileobj(f, g)
+            os.replace(out + ".part", out)
+            n += 1
+    log("%s: %d files unpacked into %s" % (name, n, dest))
+
+
 def main():
     a = sys.argv[1:]
     if a[:1] == ["repos"]:
         for name, (url, commit) in REPOS.items():
             print("%s\t%s\t%s" % (name, url, commit))
+    elif a[:1] == ["archives"]:
+        for name, (url, size, sha, _, _) in ARCHIVES.items():
+            print("%s\t%s\t%d\t%s" % (name, url, size, sha))
+    elif a[:1] == ["extract"] and len(a) == 4:
+        extract(os.path.abspath(a[1]), os.path.abspath(a[2]), a[3])
     elif a[:1] == ["folders"] and len(a) == 2:
         for f in folders(a[1]):
             print(f)

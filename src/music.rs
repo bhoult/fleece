@@ -16,7 +16,7 @@
 //! Freeverb, a ping-pong delay, a gated reverb (synthwave's snare) or a rumble
 //! (techno's kick), sidechain ducking, and a master with a DC blocker, a slow
 //! leveller, a soft knee and a lookahead limiter. 48 kHz stereo, played through
-//! pacat (`Player`) or written to a WAV (`render_wav`).
+//! the sound device or pacat (`Player`) or written to a WAV (`render_wav`).
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -38,10 +38,27 @@ pub const GENRES: &[&str] = &[
     "TAVERN",
     "SKA",
     "MARIACHI",
-    "INDONESIAN",
+    "GAMELAN",
     "STARCONFLICT",
     "CELTIC",
     "WESTERN",
+    // the styled genres (styled.rs, styles.rs)
+    "CLASSICAL",
+    "ORCHESTRA",
+    "ROCK",
+    "60S",
+    "70S",
+    "80S",
+    "90S",
+    "2000S",
+    "2010S",
+    "2020S",
+    "KENYAN",
+    "YOGA",
+    "ELEVATOR",
+    "CORPORATE",
+    "WORSHIP",
+    "PRAISE",
 ];
 const AMBIENT: usize = 0;
 const TECHNO: usize = 1;
@@ -55,31 +72,76 @@ const INDONESIAN: usize = 8;
 const STARCONFLICT: usize = 9;
 const CELTIC: usize = 10;
 const WESTERN: usize = 11;
-/// Other names `find` takes for a genre (squashed, as it compares them).
+const CLASSICAL: usize = 12;
+const ORCHESTRA: usize = 13;
+const ROCK: usize = 14;
+const SIXTIES: usize = 15;
+const SEVENTIES: usize = 16;
+const EIGHTIES: usize = 17;
+const NINETIES: usize = 18;
+const NOUGHTIES: usize = 19;
+const TENS: usize = 20;
+const TWENTIES: usize = 21;
+const KENYAN: usize = 22;
+const YOGA: usize = 23;
+const ELEVATOR: usize = 24;
+const CORPORATE: usize = 25;
+const WORSHIP: usize = 26;
+const PRAISE: usize = 27;
+/// Other names `find` takes for a genre (squashed, as it compares them;
+/// gamelan's songs were INDONESIAN's once, so their ids still say so).
 const ALIASES: &[(&str, &str)] = &[
     ("KELTIC", "CELTIC"),
     ("SPAGHETTIWESTERN", "WESTERN"),
     ("SPAGHETTI", "WESTERN"),
-    ("GAMELAN", "INDONESIAN"),
+    ("INDONESIAN", "GAMELAN"),
     ("SPACEOPERA", "STARCONFLICT"),
+    ("ORCHESTRAL", "ORCHESTRA"),
+    ("SYMPHONY", "ORCHESTRA"),
+    ("SIXTIES", "60S"),
+    ("1960S", "60S"),
+    ("SEVENTIES", "70S"),
+    ("1970S", "70S"),
+    ("EIGHTIES", "80S"),
+    ("1980S", "80S"),
+    ("NINETIES", "90S"),
+    ("1990S", "90S"),
+    ("NOUGHTIES", "2000S"),
+    ("TWENTYTENS", "2010S"),
+    ("TWENTYTWENTIES", "2020S"),
+    ("BENGA", "KENYAN"),
+    ("MEDITATION", "YOGA"),
+    ("MUZAK", "ELEVATOR"),
+    ("EASYLISTENING", "ELEVATOR"),
+    ("LOUNGE", "ELEVATOR"),
+    ("GOSPEL", "PRAISE"),
 ];
 /// How many genres.
 const NG: usize = GENRES.len();
 
-// the later genres, each in a file of its own (src/music/)
+// the later genres, each in a file of its own (src/music/), and the styled
+// ones, their composer and their tables
 mod celtic;
 mod indonesian;
+mod phrasing;
 mod starconflict;
+mod styled;
+mod styles;
+mod tuned;
+mod varied;
 mod western;
 use celtic::*;
 use indonesian::*;
 use starconflict::*;
+use styled::*;
+use styles::*;
+use varied::*;
 use western::*;
 
 /// Whether `genre`'s pieces end on a final hit (its last bar its own in a mix,
 /// the drummer's beat left out).
 fn ends_on_a_hit(genre: usize) -> bool {
-    matches!(genre, POLKA | TAVERN | SKA | MARIACHI | INDONESIAN | STARCONFLICT | CELTIC | WESTERN)
+    matches!(genre, POLKA | TAVERN | SKA | MARIACHI | INDONESIAN | STARCONFLICT | CELTIC | WESTERN) || is_styled(genre)
 }
 /// The music's ids: a genre alone (below `NG`), or a mix of a primary genre and a
 /// secondary one (`mix_id`): the primary writes the music (its form, meter,
@@ -87,7 +149,11 @@ fn ends_on_a_hit(genre: usize) -> bool {
 /// tempo, near enough), and each part has an instrument of each.
 pub const IDS: usize = NG * (NG + 1);
 /// Each genre's tempo, about (a mix's lies 60 % of the way to its drummer's).
-const MID_BPM: [f64; NG] = [94.0, 132.0, 112.0, 90.0, 120.0, 115.0, 135.0, 118.0, 90.0, 108.0, 112.0, 100.0];
+const MID_BPM: [f64; CLASSICAL] = [94.0, 132.0, 112.0, 90.0, 120.0, 115.0, 135.0, 118.0, 90.0, 108.0, 112.0, 100.0];
+
+fn mid_bpm(g: usize) -> f64 {
+    if g < CLASSICAL { MID_BPM[g] } else { MID_BPM_STYLED[(g - CLASSICAL).min(NG - CLASSICAL - 1)] }
+}
 
 /// The id of `primary` alone, or mixed with `secondary` (another genre).
 pub fn mix_id(primary: usize, secondary: Option<usize>) -> usize {
@@ -118,17 +184,22 @@ pub fn cli_names() -> String {
 
 /// The composer's dice for `id`: the mixes of the first eight genres as they
 /// were numbered with eight (primary + 8 * (secondary + 1)), so a seed plays
-/// the music it did; any id with a later genre in it above those.
+/// the music it did; those of the first twelve as they were with twelve;
+/// any id with a styled genre in it above those.
 fn dice_key(id: usize) -> u64 {
     const OLD: usize = 8;
+    const TWELVE: usize = CLASSICAL;
     match parts(id) {
         (p, s) if p < OLD && s.is_none_or(|g| g < OLD) => (p + OLD * s.map_or(0, |g| g + 1)) as u64,
-        (p, s) => (OLD * (OLD + 1) + p + NG * s.map_or(0, |g| g + 1)) as u64,
+        (p, s) if p < TWELVE && s.is_none_or(|g| g < TWELVE) => {
+            (OLD * (OLD + 1) + p + TWELVE * s.map_or(0, |g| g + 1)) as u64
+        }
+        (p, s) => (OLD * (OLD + 1) + TWELVE * (TWELVE + 1) + p + NG * s.map_or(0, |g| g + 1)) as u64,
     }
 }
 
 /// `id` in its one spelling (a mix of a genre with itself is the genre alone).
-fn canon(id: usize) -> usize {
+pub fn canon(id: usize) -> usize {
     let (p, s) = parts(id);
     mix_id(p, s)
 }
@@ -1223,12 +1294,14 @@ impl Drum {
 
 // ---------------------------------------------------------------- effects
 
+#[derive(Clone)]
 struct Comb {
     b: Vec<f32>,
     i: usize,
     z: f32,
 }
 
+#[derive(Clone)]
 struct Allpass {
     b: Vec<f32>,
     i: usize,
@@ -1236,6 +1309,7 @@ struct Allpass {
 
 /// Freeverb (Jezar's): eight damped combs and four allpasses a side, its
 /// lengths scaled from 44.1 to 48 kHz and by `size`.
+#[derive(Clone)]
 struct Reverb {
     cl: Vec<Comb>,
     cr: Vec<Comb>,
@@ -1305,6 +1379,7 @@ const DLEN: usize = 1 << 17;
 /// A ping-pong delay (in on the left, crossing sides each repeat) with a
 /// band-pass in the loop so repeats darken and thin; its time glides to a new
 /// tempo rather than jumping.
+#[derive(Clone)]
 struct Delay {
     l: Vec<f32>,
     r: Vec<f32>,
@@ -1360,6 +1435,7 @@ const LOOK: usize = 48;
 /// A lookahead peak limiter: the gain each sample needs, its minimum over the
 /// next millisecond, a release, then a millisecond's moving average, applied
 /// to the signal delayed a millisecond (so it is down before any peak arrives).
+#[derive(Clone)]
 struct Limiter {
     ceil: f32,
     dl: [[f32; 2]; LOOK],
@@ -1414,6 +1490,7 @@ impl Limiter {
 /// The master: an optional low-pass and tape wow (lo-fi), gain, a slow
 /// leveller (half the way to the target loudness, within ±6 dB), a DC
 /// blocker, a soft knee and the limiter.
+#[derive(Clone)]
 struct Master {
     gain: f32,
     target: f32,
@@ -1436,7 +1513,19 @@ struct Master {
     lk: f32,
     lmax: f32,
     lim: Limiter,
+    /// a tilt: shelves below 250 Hz and above 2.5 kHz (linear gains; 1: flat),
+    /// one-pole each, and their filters' state (left, right)
+    lo_g: f32,
+    hi_g: f32,
+    lo_z: [f32; 2],
+    hi_z: [f32; 2],
+    /// the optimiser's on the tilt (dB, added to the genre's)
+    tilt_add: (f32, f32),
 }
+
+/// The tilt's shelves' corners' one-pole coefficients (250 Hz, 2.5 kHz).
+const TILT_LO: f32 = 1.0 - 0.96780;
+const TILT_HI: f32 = 1.0 - 0.72093;
 
 impl Master {
     fn new() -> Master {
@@ -1458,7 +1547,20 @@ impl Master {
             lk: 0.5,
             lmax: 2.0,
             lim: Limiter::new(0.89),
+            lo_g: 1.0,
+            hi_g: 1.0,
+            lo_z: [0.0; 2],
+            hi_z: [0.0; 2],
+            tilt_add: (0.0, 0.0),
         }
+    }
+
+    /// The tilt: the lows (below 250 Hz) and highs (above 2.5 kHz) up or
+    /// down (dB), the leveller keeping the loudness. A genre's balance of
+    /// low, middle and high against its records' (tools/validate).
+    fn set_tilt(&mut self, lo_db: f32, hi_db: f32) {
+        self.lo_g = 10f32.powf((lo_db + self.tilt_add.0) / 20.0);
+        self.hi_g = 10f32.powf((hi_db + self.tilt_add.1) / 20.0);
     }
 
     fn set_lp(&mut self, hz: f32) {
@@ -1473,6 +1575,15 @@ impl Master {
         if self.lp < 19000.0 {
             l = self.f[0].lp(l);
             r = self.f[1].lp(r);
+        }
+        if self.lo_g != 1.0 || self.hi_g != 1.0 {
+            let mut shelf = |x: f32, k: usize| {
+                self.lo_z[k] += (x - self.lo_z[k]) * TILT_LO;
+                self.hi_z[k] += (x - self.hi_z[k]) * TILT_HI;
+                x + (self.lo_g - 1.0) * self.lo_z[k] + (self.hi_g - 1.0) * (x - self.hi_z[k])
+            };
+            l = shelf(l, 0);
+            r = shelf(r, 1);
         }
         if self.wow_to > 0.0 || self.wow > 0.0 {
             self.wow += (self.wow_to - self.wow) * 2e-5;
@@ -1515,6 +1626,7 @@ impl Master {
 
 /// Noise textures: a riser (noise swept up a band-pass), wind (pinkish noise
 /// through a wandering band-pass), vinyl crackle and hiss.
+#[derive(Clone)]
 struct Fx {
     riser_left: u32,
     riser_len: u32,
@@ -1677,7 +1789,7 @@ const TOM_HI: u8 = 3;
 const SHAKER: u8 = 4;
 
 /// What the composer asks of the synthesiser.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Ev {
     Hit {
         ch: u8,
@@ -1698,6 +1810,7 @@ enum Ev {
     },
 }
 
+#[derive(Clone)]
 struct Channel {
     patch: Patch,
     voices: Vec<Voice>,
@@ -1734,6 +1847,44 @@ struct Channel {
     /// the round robin the next sampled note (0) or hit (by its kind)
     /// takes: each cycles in order (a shaker's strokes down and up)
     rr: [u32; 8],
+    /// a chorus's level (0: none): two delayed copies, their delays swung
+    /// half a cycle apart, one to each side (an 80s polysynth's, a Juno's);
+    /// its line (made when first wanted), where it writes, the swing's phase
+    chorus: f32,
+    cline: Vec<f32>,
+    cw: usize,
+    cph: f32,
+    /// a second take's share on the right (0: none): what it plays on the
+    /// left, and on the right a copy a little late, its lateness wandering
+    /// as a player's does (a part double-tracked, panned hard); its line,
+    /// where it writes, the wander's phases
+    double: f32,
+    dline: Vec<f32>,
+    dw: usize,
+    dph: [f32; 2],
+    /// the optimiser's level on it, and its spread on the pan (1: as written)
+    trim: f32,
+    spread: f32,
+}
+
+/// The chorus's line (21 ms), its delay and swing (s), and the swing's rate (Hz).
+const CHORUS_LEN: usize = 1024;
+const CHORUS_DELAY: f32 = 0.007;
+const CHORUS_DEPTH: f32 = 0.0025;
+const CHORUS_RATE: f32 = 0.6;
+/// The second take's lateness (s), how far it wanders, and the wander's two rates (Hz).
+const DOUBLE_DELAY: f32 = 0.014;
+const DOUBLE_DEPTH: f32 = 0.0008;
+const DOUBLE_RATES: [f32; 2] = [0.23, 0.071];
+
+/// A chorus's or a double's line, `secs` back from where it writes (`w`).
+fn tap(line: &[f32], w: usize, secs: f32) -> f32 {
+    let back = secs * SR;
+    let i = back as usize;
+    let fr = back - i as f32;
+    let a = line[(w + CHORUS_LEN - i) % CHORUS_LEN];
+    let b = line[(w + CHORUS_LEN - i - 1) % CHORUS_LEN];
+    a + (b - a) * fr
 }
 
 impl Channel {
@@ -1765,6 +1916,16 @@ impl Channel {
             width: 1.0,
             buf: [[0.0; 2]; BLOCK],
             rr: [0; 8],
+            chorus: 0.0,
+            cline: Vec::new(),
+            cw: 0,
+            cph: 0.0,
+            double: 0.0,
+            dline: Vec::new(),
+            dw: 0,
+            dph: [0.0, 0.37],
+            trim: 1.0,
+            spread: 1.0,
         }
     }
 
@@ -1848,13 +2009,44 @@ impl Channel {
                 *o = [m + d, m - d];
             }
         }
+        if self.chorus > 0.0 {
+            let chorus = self.chorus;
+            if self.cline.is_empty() {
+                self.cline = vec![0.0; CHORUS_LEN];
+            }
+            // the dry a little down, so it is no louder for the copies
+            let dry = 1.0 / (1.0 + 0.5 * chorus);
+            for o in self.buf[..n].iter_mut() {
+                self.cline[self.cw] = 0.5 * (o[0] + o[1]);
+                self.cph = wrap(self.cph + CHORUS_RATE / SR);
+                let l = tap(&self.cline, self.cw, CHORUS_DELAY + CHORUS_DEPTH * sin01(self.cph));
+                let r = tap(&self.cline, self.cw, CHORUS_DELAY + CHORUS_DEPTH * sin01(self.cph + 0.5));
+                *o = [(o[0] + chorus * l) * dry, (o[1] + chorus * r) * dry];
+                self.cw = (self.cw + 1) % CHORUS_LEN;
+            }
+        }
+        if self.double > 0.0 {
+            if self.dline.is_empty() {
+                self.dline = vec![0.0; CHORUS_LEN];
+            }
+            for o in self.buf[..n].iter_mut() {
+                let m = 0.5 * (o[0] + o[1]);
+                self.dline[self.dw] = m;
+                self.dph = [wrap(self.dph[0] + DOUBLE_RATES[0] / SR), wrap(self.dph[1] + DOUBLE_RATES[1] / SR)];
+                let late = DOUBLE_DELAY + DOUBLE_DEPTH * 0.5 * (sin01(self.dph[0]) + sin01(self.dph[1]));
+                let take = tap(&self.dline, self.dw, late);
+                *o = [m, m + (take - m) * self.double];
+                self.dw = (self.dw + 1) % CHORUS_LEN;
+            }
+        }
         self.gain_s += (self.gain - self.gain_s) * 0.05;
-        let mut g = self.gain_s;
+        let mut g = self.gain_s * self.trim;
         if self.swell_s > 1e-4 {
             g *= 1.0 - self.swell_s * (0.5 - 0.5 * sin01(self.swell_ph));
         }
-        let gl = g * (1.0 - self.pan).min(1.0);
-        let gr = g * (1.0 + self.pan).min(1.0);
+        let pan = self.pan * self.spread;
+        let gl = g * (1.0 - pan).min(1.0);
+        let gr = g * (1.0 + pan).min(1.0);
         for i in 0..n {
             let d = 1.0 - self.duck * sc[i];
             let l = self.buf[i][0] * gl * d;
@@ -1874,11 +2066,14 @@ const R2_OFF: u8 = 0;
 const R2_GATE: u8 = 1;
 const R2_RUMBLE: u8 = 2;
 
+#[derive(Clone)]
 struct Synth {
     ch: Vec<Channel>,
     rev: Reverb,
     rev_wet: f32,
     rev_s: f32,
+    /// the optimiser's on the reverb's send (1: as written)
+    rev_k: f32,
     dly: Delay,
     dly_out: f32,
     dly_rev: f32,
@@ -1921,6 +2116,7 @@ impl Synth {
             STARCONFLICT => 1.3,
             CELTIC => 0.75,
             WESTERN => 1.1,
+            g if is_styled(g) => room_styled(g),
             _ => 0.9,
         };
         let (writer, drummer) = parts(genre);
@@ -1935,6 +2131,7 @@ impl Synth {
             rev: Reverb::new(size),
             rev_wet: 0.3,
             rev_s: 0.3,
+            rev_k: 1.0,
             dly: Delay::new(),
             dly_out: 1.0,
             dly_rev: 0.2,
@@ -1958,6 +2155,18 @@ impl Synth {
             r2s: [0.0; BLOCK],
             scb: [0.0; BLOCK],
         }
+    }
+
+    /// The optimiser's settings `t` (`tuned::KNOBS`) on the mix: each
+    /// channel's level and spread, the reverb, the tilt.
+    fn tune(&mut self, t: &[f32; tuned::NKNOBS]) {
+        for (k, c) in self.ch.iter_mut().enumerate() {
+            c.trim = 10f32.powf(t[k] / 20.0);
+            c.spread = t[tuned::K_SPREAD];
+        }
+        self.rev_k = t[tuned::K_REVERB];
+        self.m.tilt_add = (t[tuned::K_TILT_LO], t[tuned::K_TILT_HI]);
+        self.m.set_tilt(0.0, 0.0);
     }
 
     fn fire(&mut self, e: Ev) {
@@ -2028,7 +2237,7 @@ impl Synth {
                 c.mix(n, &scb[..n], &mut dry[..n], &mut rs[..n], &mut ds[..n], &mut r2s[..n]);
             }
         }
-        self.rev_s += (self.rev_wet - self.rev_s) * 0.01;
+        self.rev_s += (self.rev_wet * self.rev_k - self.rev_s) * 0.01;
         for i in 0..n {
             let (dl, dr) = self.dly.tick(self.ds[i]);
             let (rl, rr) = self.rev.tick(self.rs[i] + (dl + dr) * self.dly_rev);
@@ -2632,6 +2841,7 @@ const END_MIN_PIECE: f64 = 45.0;
 /// The last bar's tempo at most this much slower (an ending's ritardando).
 const RIT_MAX: f64 = 0.35;
 
+#[derive(Clone)]
 struct Song {
     genre: usize,
     rng: Rng,
@@ -2714,6 +2924,7 @@ struct Song {
     sw: StarConflict,
     ce: Celtic,
     wn: Western,
+    sy: Styled,
     /// where the music is to end (`--ending natural`), else None: it goes on
     end: Option<End>,
     /// a mix's drummer (the genre `genre` writes for), a synthesiser its
@@ -2721,10 +2932,17 @@ struct Song {
     guest: Option<usize>,
     scratch: Option<Box<Synth>>,
     dr: Drummer,
+    /// how it is made
+    opts: Opts,
 }
 
 impl Song {
+    #[cfg(test)]
     fn new(genre: usize, seed: u64, s: &mut Synth) -> Song {
+        Song::with(genre, seed, s, PLAYED)
+    }
+
+    fn with(genre: usize, seed: u64, s: &mut Synth, opts: Opts) -> Song {
         let (writer, guest) = parts(genre);
         let mut song = Song {
             genre: writer,
@@ -2792,27 +3010,34 @@ impl Song {
             sw: StarConflict::default(),
             ce: Celtic::default(),
             wn: Western::default(),
+            sy: Styled::default(),
             end: None,
             guest,
             scratch: guest.map(|g| Box::new(Synth::new(g))),
             dr: Drummer::default(),
+            opts,
         };
         song.new_piece(s);
         song.section_start(s);
         song
     }
 
-    /// 16ths a bar: 2/4 for polka, 4/4 for the rest.
     fn bar_steps(&self) -> u32 {
+        self.bar_steps_at(self.sec_bar)
+    }
+
+    /// Sixteenths in this section's bar `k`, including changes of meter.
+    fn bar_steps_at(&self, k: u32) -> u32 {
         match self.genre {
             POLKA => 8,
             TAVERN => self.tv.bar_steps.max(1),
             SKA => self.sk.bar_steps.max(1),
             MARIACHI => self.mc.bar_steps.max(1),
             INDONESIAN => self.idn.bar_steps.max(1),
-            STARCONFLICT => self.sw.bs_at(self.sec_bar),
+            STARCONFLICT => self.sw.bs_at(k),
             CELTIC => self.ce.bar_steps.max(1),
-            WESTERN => self.wn.bs_at(self.sec_bar),
+            WESTERN => self.wn.bs_at(k),
+            g if is_styled(g) => self.sy.bar_steps.max(1),
             _ => 16,
         }
     }
@@ -2827,6 +3052,7 @@ impl Song {
             STARCONFLICT => self.sw.beat_steps.max(1),
             CELTIC => self.ce.beat_steps.max(1),
             WESTERN => self.wn.beat_steps.max(1),
+            g if is_styled(g) => self.sy.beat_steps.max(1),
             _ => 4,
         }
     }
@@ -2834,12 +3060,7 @@ impl Song {
     /// Bar `k` of the section playing, in samples (starconflict's and western's
     /// meters change from bar to bar).
     fn bar_len_at(&self, k: u32) -> f64 {
-        let steps = match self.genre {
-            STARCONFLICT => self.sw.bs_at(k),
-            WESTERN => self.wn.bs_at(k),
-            _ => self.bar_steps(),
-        };
-        steps as f64 * self.step_len()
+        self.bar_steps_at(k) as f64 * self.step_len()
     }
 
     /// A 16th, in samples.
@@ -2928,8 +3149,14 @@ impl Song {
     /// A progression from the genre's pool: eight bars, or sixteen with each
     /// chord held two (ambient, sometimes).
     fn draw_prog(&mut self) -> Vec<Harm> {
+        let pl = if is_styled(self.genre) { self.sy_pool() } else { self.pool_now() };
         let r = &mut self.rng;
-        let v = halves(r.pick(pool(self.genre, self.mode)));
+        let mut row = r.pick(&pl);
+        // (written with more variety: the rows a dozen styles share, half as often)
+        if self.opts.varied && pl.len() > 2 && COMMON_ROWS.contains(&row) && r.chance(0.5) {
+            row = r.pick(&pl);
+        }
+        let v = halves(row);
         if self.genre == AMBIENT && r.chance(0.35) {
             v.chunks(2).flat_map(|c| [c[0], c[1], c[0], c[1]]).collect()
         } else {
@@ -3005,18 +3232,26 @@ impl Song {
             self.steer_end(s, t0);
         }
         let sec = self.plan[self.sec];
-        // the last bar before a key change ends on the new key's dominant
-        if self.genre != POLKA && self.sec_bar + 1 == sec.bars {
+        // Let held chords and two-bar motifs see the approaching dominant
+        // before the last bar of the section is played.
+        let pivot_bar = if self.opts.varied { 0 } else { sec.bars - 1 };
+        if self.genre != POLKA && self.sec_bar == pivot_bar {
             let next = self.lifts.get(self.sec + 1).copied();
             if let Some(l) = next.filter(|&l| l != self.lift) {
                 let root = (l - self.lift + 7).rem_euclid(12);
-                self.pivot = Some((self.sec_bar * 2 + 1, Harm { root, q: Q_DOM7, inv: 0 }));
+                self.pivot = Some((sec.bars * 2 - 1, Harm { root, q: Q_DOM7, inv: 0 }));
             }
         }
         let len = self.bar_steps() as f64 * self.step_len();
         // (a jig's; mariachi's, the battle's and the gallop's 6/8 are even)
-        let lilt =
-            if self.beat_steps() == 6 && !matches!(self.genre, MARIACHI | STARCONFLICT | WESTERN) { 0.18 } else { 0.0 };
+        let lilt = if self.beat_steps() == 6
+            && !matches!(self.genre, MARIACHI | STARCONFLICT | WESTERN)
+            && !is_styled(self.genre)
+        {
+            0.18
+        } else {
+            0.0
+        };
         let mut b = Bar { t0, step: self.step_len(), swing: self.swing, lilt, lift: self.lift, ev };
         if self.sec_bar.is_multiple_of(8) && self.sec_bar > 0 && sec.kind == MAIN {
             // now and then an optional layer sits out a phrase
@@ -3031,9 +3266,16 @@ impl Song {
                 STARCONFLICT => &[L_BELL, L_HAT, L_CTR],
                 CELTIC => &[L_LEAD, L_PERC, L_HAT],
                 WESTERN => &[L_BELL, L_HAT, L_CTR],
+                g if is_styled(g) => &[L_CTR, L_ARP, L_PAD, L_PERC],
                 _ => &[L_HAT],
             };
             self.mute = if self.rng.chance(0.5) { self.rng.pick(opt) } else { 0 };
+        }
+        if self.opts.varied && is_styled(self.genre) && sec.kind == MAIN && matches!(self.sec_bar, 0 | 4) {
+            // (written with more variety: a part's halves each with what the
+            // section drew to sit out; an eight-bar part has no phrase's
+            // start past its first for the rule above)
+            self.mute = self.sy.vary.out[(self.sec_bar / 4) as usize];
         }
         let m = sec.mask & !self.mute;
         for w in self.walk.iter_mut() {
@@ -3052,6 +3294,7 @@ impl Song {
             STARCONFLICT => self.starconflict(s, &mut b, sec, m),
             CELTIC => self.celtic(s, &mut b, sec, m),
             WESTERN => self.western(s, &mut b, sec, m),
+            g if is_styled(g) => self.styled(s, &mut b, sec, m),
             _ => self.polka(&mut b, sec),
         }
         // a mix: the drummer's beat for the writer's (but for polka's,
@@ -3070,8 +3313,10 @@ impl Song {
         }
         // the arc: an intro opens the melodic parts' filters, an outro closes them
         let x = (self.sec_bar as f32 + 1.0) / sec.bars as f32;
+        let sweeps = self.genre < POLKA || (is_styled(self.genre) && self.style().sweep);
         let sweep = match sec.kind {
-            _ if self.genre >= POLKA => 20000.0,
+            _ if !sweeps => 20000.0,
+            INTRO | BUILD if is_styled(self.genre) => 600.0 * (x * 5.05).exp2(),
             INTRO => 600.0 * (x * 5.05).exp2(),
             OUTRO => 600.0 * ((1.0 - x) * 3.5 + 1.5).exp2(),
             _ => 20000.0,
@@ -3171,7 +3416,8 @@ impl Song {
         let w: [f32; 7] = match self.genre {
             AMBIENT => [2.0, 2.0, 0.0, 3.0, 1.0, 2.0, 0.0],
             TECHNO => [0.0, 2.0, 2.0, 0.0, 0.0, 3.0, 0.5],
-            SYNTHWAVE => [1.5, 2.0, 0.0, 0.0, 0.0, 5.0, 1.5],
+            // (major about as often as minor, as synthwave's records are)
+            SYNTHWAVE => [3.5, 1.5, 0.0, 0.5, 0.5, 3.5, 0.5],
             LOFI => [3.0, 3.0, 0.0, 0.5, 1.0, 1.0, 0.0],
             TAVERN => [2.0, 3.0, 0.0, 0.0, 3.0, 2.0, 0.0],
             SKA => [5.0, 1.0, 0.0, 0.0, 1.5, 1.5, 0.5],
@@ -3182,6 +3428,8 @@ impl Song {
             STARCONFLICT => [4.0, 0.0, 0.6, 1.2, 0.8, 3.0, 1.2],
             WESTERN => [1.0, 1.0, 1.0, 0.0, 0.6, 3.0, 2.0],
             INDONESIAN | CELTIC => [3.0, 3.0, 0.0, 0.5, 1.0, 1.0, 0.0],
+            // (the styled genres' styles draw their own)
+            g if is_styled(g) => [1.0; 7],
             // polka: major mostly, now and then a minor one
             _ => [4.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         };
@@ -3193,8 +3441,14 @@ impl Song {
         self.pad_v.clear();
         self.keys_v.clear();
         if let (Some(g), Some(x)) = (self.guest, self.scratch.as_deref_mut()) {
-            // a mix's drums: tuned and levelled as the drummer's own pieces have them
-            sounds(g, &mut self.rng, x);
+            // a mix's drums: tuned and levelled as the drummer's own pieces
+            // have them (a styled drummer's in one of its styles)
+            if is_styled(g) {
+                self.sy.dstyle = pick_style(g, &mut self.rng);
+                sounds_style(&styles_of(g)[self.sy.dstyle].1, &mut self.rng, x);
+            } else {
+                sounds(g, &mut self.rng, x);
+            }
         }
         match self.genre {
             AMBIENT => self.piece_ambient(s),
@@ -3208,9 +3462,20 @@ impl Song {
             STARCONFLICT => self.piece_starconflict(s),
             CELTIC => self.piece_celtic(s),
             WESTERN => self.piece_western(s),
+            g if is_styled(g) => self.piece_styled(s),
             _ => self.piece_polka(s),
         }
         self.fuse(s);
+        if self.opts.varied {
+            self.vary_guest();
+        }
+        if self.opts.tuned
+            && let Some(t) = tuning(self.genre)
+        {
+            self.bpm *= t[tuned::K_TEMPO] as f64;
+            self.swing = (self.swing + t[tuned::K_SWING]).clamp(0.0, 0.45);
+            self.human *= t[tuned::K_HUMAN];
+        }
         let meter = match (self.genre, self.tv.kind) {
             (POLKA, _) => "2/4",
             (TAVERN, T_JIG) => "6/8 jig",
@@ -3225,6 +3490,7 @@ impl Song {
             (STARCONFLICT, _) => self.sw.meter,
             (CELTIC, _) => self.ce.meter,
             (WESTERN, _) => self.wn.meter,
+            (g, _) if is_styled(g) => self.sy.meter,
             _ => "4/4",
         };
         self.log.push((self.bpm, self.root, self.mode, meter));
@@ -3242,9 +3508,11 @@ impl Song {
         // which progression: A for verses, B for choruses and later mains,
         // C for bridges and breaks
         let mains_before = self.plan[..self.sec].iter().filter(|x| x.kind == MAIN).count();
+        let styled_which = if is_styled(self.genre) { self.sy_which() } else { 0 };
         let r = &mut self.rng;
         let which = match (self.genre, sec.kind) {
             (POLKA | TAVERN, _) => 0,
+            (g, _) if is_styled(g) => styled_which,
             (_, BREAK) => 2,
             (AMBIENT, MAIN) => self.sec % 2,
             (TECHNO, MAIN) => (mains_before >= 1) as usize,
@@ -3325,7 +3593,11 @@ impl Song {
             STARCONFLICT => self.starconflict_section(),
             CELTIC => self.celtic_section(),
             WESTERN => self.western_section(),
+            g if is_styled(g) => self.styled_section(s),
             _ => self.polka_section(),
+        }
+        if self.opts.varied {
+            self.vary_guest_section();
         }
         self.dress(s, dress);
     }
@@ -3367,22 +3639,42 @@ impl Song {
         }
     }
 
-    /// The pad: a chord at each change, voice-led, held until the next.
+    /// The pad: hold to the next change, renewing the chord at a phrase
+    /// boundary where a layer can drop out or come back. Only common tones
+    /// get the extra overlap. Other notes have their own release already.
     fn pads(&mut self, b: &mut Bar, ch: usize, lo: i32, hi: i32, vel: f32, open: bool, tail: f32) {
+        let styled = is_styled(self.genre);
+        let varied = self.opts.varied;
+        let sec = self.plan[self.sec];
+        let halves = if styled { 8 } else { 16 };
+        let limit = if varied {
+            let last = sec.bars - (styled && sec.kind == OUTRO) as u32;
+            (2 * last).min((self.sec_bar * 2 / halves + 1) * halves)
+        } else if styled {
+            sec.bars * 2
+        } else {
+            u32::MAX
+        };
+        // The original shared pad used eight steps even in 6/8.
         for h in 0..2 {
+            let span = |k: u32| if varied || styled { self.bar_steps_at(k / 2) as f32 * 0.5 } else { 8.0 };
             let half = self.sec_bar * 2 + h;
             let c = self.chord(half);
-            if !(half == 0 || self.chord(half - 1) != c) {
+            if half > 0 && !(varied && half.is_multiple_of(halves)) && self.chord(half - 1) == c {
                 continue;
             }
-            let mut n = 1;
-            while n < 16 && self.chord(half + n) == c {
-                n += 1;
+            let mut end = half + 1;
+            while end < limit && end - half < 16 && self.chord(end) == c {
+                end += 1;
             }
+            let len = (half..end).map(span).sum::<f32>();
+            let at = h as f32 * span(half);
+            let next = if varied && end < limit { self.chord(end).mask(self.root) } else { 0 };
             let v = self.voicing(c, lo, hi, &self.pad_v, open);
             for (i, &note) in v.iter().enumerate() {
                 let vv = vel * (1.0 - 0.05 * i as f32);
-                b.note(h as f32 * 8.0, 0.0, ch, note, vv, n as f32 * 8.0 + tail, false);
+                let extra = if !varied || next & (1 << note.rem_euclid(12)) != 0 { tail } else { 0.0 };
+                b.note(at, 0.0, ch, note, vv, len + extra, false);
             }
             self.pad_v = v;
         }
@@ -3398,16 +3690,10 @@ impl Song {
         self.mel_pb = pb;
         self.mel_bar += 1;
         let tonic = self.tonic_near(self.lead_center);
-        for k in 0..self.phrase.len() {
-            let n = self.phrase[k];
-            if n.step as u32 / 16 != pb {
-                continue;
-            }
-            let st = n.step % 16;
-            let c = self.chord(self.sec_bar * 2 + (st >= 8) as u32);
-            let p = self.mel_pitch(n.deg + self.ptrans, c, st.is_multiple_of(8) || n.len >= 4);
+        for played in self.melody_bar(&self.phrase, pb, self.ptrans) {
+            let n = played.note;
             let j = self.rng.range(0.0, late);
-            b.note(st as f32, j, ch, tonic + p, n.vel * vel, n.len as f32 * legato, false);
+            b.note((n.step % 16) as f32, j, ch, tonic + played.pitch, n.vel * vel, n.len as f32 * legato, false);
         }
     }
 
@@ -3646,16 +3932,13 @@ impl Song {
                 self.mel_pb = pb;
                 self.mel_bar += 1;
                 let tonic = self.tonic_near(self.lead_center);
-                for k in 0..self.phrase.len() {
-                    let n = self.phrase[k];
-                    if n.step as u32 / 16 != pb || self.rng.chance(0.1) {
+                for played in self.melody_bar(&self.phrase, pb, self.ptrans) {
+                    if self.rng.chance(0.1) {
                         continue;
                     }
-                    let st = n.step % 16;
-                    let c = self.chord(i * 2 + (st >= 8) as u32);
-                    let p = self.mel_pitch(self.penta(n.deg + self.ptrans), c, st.is_multiple_of(8));
+                    let n = played.note;
                     let j = self.rng.range(0.0, self.human);
-                    b.note(st as f32, j, CH_BELL, tonic + p, 0.35 + 0.35 * n.vel, 4.0, false);
+                    b.note((n.step % 16) as f32, j, CH_BELL, tonic + played.pitch, 0.35 + 0.35 * n.vel, 4.0, false);
                 }
             } else {
                 for beat in 0..4 {
@@ -3932,11 +4215,10 @@ impl Song {
             // the hook: a bar of plucks, moved up in the B groups, the stabs answering
             let tonic = self.tonic_near(self.lead_center);
             let by = if vb { 2 } else { 0 };
-            for k in 0..self.hook.len() {
-                let n = self.hook[k];
-                let c = self.chord(i * 2 + (n.step >= 8) as u32);
-                let p = self.mel_pitch(n.deg + by, c, n.step % 8 == 0);
-                b.note(n.step as f32, 0.0, CH_LEAD, tonic + p, n.vel * 0.85, (n.len as f32).min(3.0) * 0.8, false);
+            for played in self.melody_bar(&self.hook, 0, by) {
+                let n = played.note;
+                let len = (n.len as f32).min(3.0) * 0.8;
+                b.note(n.step as f32, 0.0, CH_LEAD, tonic + played.pitch, n.vel * 0.85, len, false);
             }
         }
         if i % 8 == 7 {
@@ -4373,19 +4655,19 @@ impl Song {
             }
         }
         let [la, lb, lc] = lens;
-        let a = polka_strain(r, a_plans, la, 0, mode);
-        let mut b = polka_strain(r, b_plans, lb, 0, mode);
+        let a = polka_strain(r, a_plans, la, 0, mode, self.opts.varied);
+        let mut b = polka_strain(r, b_plans, lb, 0, mode, self.opts.varied);
         for _ in 0..4 {
             if b.chords != a.chords {
                 break;
             }
-            b = polka_strain(r, b_plans, lb, 0, mode);
+            b = polka_strain(r, b_plans, lb, 0, mode, self.opts.varied);
         }
         // the trio: in the subdominant (a minor polka's, in its relative
         // major), up or down so the tune stays in its range
         let (up, down) = if minor { (3, -9) } else { (5, -7) };
         let tk = if tonic + up < 80 { up } else { down };
-        let c = polka_strain(r, POLKA_A, lc, tk, IONIAN);
+        let c = polka_strain(r, POLKA_A, lc, tk, IONIAN, self.opts.varied);
         let na = a.chords.len() as u32;
         let (nb, nc) = (b.chords.len() as u32, c.chords.len() as u32);
         let all = L_KICK | L_SNARE | L_HAT | L_BASS | L_KEYS | L_LEAD | L_ARP;
@@ -4404,7 +4686,7 @@ impl Song {
         plan.push((sec(MAIN, nc, 0.7), (2, 0, 0)));
         plan.push((sec(MAIN, nc, 0.95), (2, 1, 0)));
         // a dogfight (the instruments trading phrases) and the trio once more
-        let d = polka_strain(r, POLKA_B, 8, tk, IONIAN);
+        let d = polka_strain(r, POLKA_B, 8, tk, IONIAN, self.opts.varied);
         if dog {
             plan.push((sec(MAIN, 8, 0.9), (3, 0, 0)));
             plan.push((sec(MAIN, nc, 1.0), (2, 2, 0)));
@@ -4441,7 +4723,7 @@ impl Song {
             if b % 4 != 3 && r.chance(0.7) {
                 let prev = mel.iter().filter(|n| (n.step as usize) < 8 * b).last().map_or(7, |n| n.pitch);
                 let kind = r.pick(&MID_FIGS);
-                let fig = polka_figure(r, kind, chords[b], mode, prev, None, PK_LO, PK_HI);
+                let fig = polka_figure(r, kind, chords[b], mode, prev, None, self.opts.varied);
                 mel.retain(|n| n.step as usize / 8 != b);
                 mel.extend(fig.iter().map(|n| PNote { step: n.step + 8 * b as u16, ..*n }));
                 mel.sort_by_key(|n| n.step);
@@ -4514,16 +4796,19 @@ impl Song {
             b.note(0.0, 0.0, CH_ARP, t - 8, 0.85, 4.0, false);
             return;
         }
-        // the beats and the off-beats
-        b.hit(0.0, 0.0, CH_KICK, 0, 0.8 + 0.15 * e);
-        b.hit(4.0, 0.0, CH_KICK, 0, 0.7 + 0.15 * e);
-        let roll = last && self.rng.chance(0.75);
+        // the beats and the off-beats: the bass drum light under the tuba's
+        // oom, the one a little heavier (a loud one on every beat reads as a
+        // dance track's four on the floor), a drummer's few ms either way
+        let r = &mut self.rng;
+        b.hit(0.0, r.range(0.0, 0.008), CH_KICK, 0, 0.2 + 0.06 * e);
+        b.hit(4.0, r.range(0.0, 0.008), CH_KICK, 0, 0.14 + 0.06 * e);
+        let roll = last && r.chance(0.75);
         for st in [2.0, 6.0] {
             if !(roll && st == 6.0) {
-                b.hit(st, 0.0, CH_SNARE, 0, 0.35 + 0.35 * e);
+                b.hit(st, r.range(0.0, 0.008), CH_SNARE, 0, 0.35 + 0.35 * e);
             }
             if self.pk.hats && e > 0.75 {
-                b.hit(st, 0.0, CH_HAT, HAT_C, 0.4);
+                b.hit(st, r.range(0.0, 0.008), CH_HAT, HAT_C, 0.4);
             }
         }
         if roll {
@@ -4537,13 +4822,23 @@ impl Song {
         // the bass: root and fifth, or a walk into the next strain's first chord
         let next = self.pk.map.get(self.sec + 1).filter(|_| last && sec.kind == MAIN).map(|&(s2, _, f2)| {
             let st = &self.pk.strains[s2];
-            st.key + st.chords[f2 as usize].bass()
+            if self.opts.varied && matches!(self.plan[self.sec + 1].kind, BUILD | OUTRO) {
+                st.key + dom.bass()
+            } else {
+                st.key + st.chords[f2 as usize].bass()
+            }
         });
         let sc: Vec<i32> = in_range(&chord_scale(mode, h), blo - 6 - tonic_pc, blo + 18 - tonic_pc)
             .into_iter()
             .map(|p| p + tonic_pc)
             .collect();
         match next.filter(|&n| (n + self.root - root).rem_euclid(12) != 0 && self.rng.chance(0.6)) {
+            Some(n) if self.opts.varied => {
+                let target = blo + (n + self.root - blo).rem_euclid(12);
+                for (j, p) in polka_walk(&sc, root, target).into_iter().enumerate() {
+                    b.note(2.0 * j as f32, 0.0, CH_BASS, p, [0.9, 0.72, 0.82, 0.76][j], 1.7, false);
+                }
+            }
             Some(n) => {
                 let target = root - 6 + (n + self.root - (root - 6)).rem_euclid(12);
                 let d: isize = if target >= root { 1 } else { -1 };
@@ -4577,7 +4872,7 @@ impl Song {
             BUILD | OUTRO => {
                 let kind = if i == 0 { F_ARP_UP } else { F_RUN_HALF };
                 let prev = self.pk.mel.last().map_or(4, |n| n.pitch);
-                polka_figure(&mut self.rng, kind, h, mode, prev, None, PK_LO, PK_HI)
+                polka_figure(&mut self.rng, kind, h, mode, prev, None, self.opts.varied)
             }
             _ => self
                 .pk
@@ -4591,7 +4886,15 @@ impl Song {
         let grace_steps = 0.06 / b.secs(1.0);
         for n in &mel {
             let st = n.step as f32;
-            let len = n.len as f32 * if lead == CH_ARP { 0.95 } else { 0.85 };
+            // A little daylight after the offbeat lets the next oom speak.
+            let len = n.len as f32
+                * if self.opts.varied && n.step % 4 == 2 && n.len == 2 {
+                    0.7
+                } else if lead == CH_ARP {
+                    0.95
+                } else {
+                    0.85
+                };
             let mut late = 0.0;
             if n.grace != 0 {
                 b.note(st, 0.0, lead, tune + n.pitch + n.grace as i32, n.vel * vel * 0.7, grace_steps, false);
@@ -4599,8 +4902,11 @@ impl Song {
             }
             b.note(st, late, lead, tune + n.pitch, n.vel * vel, len, n.grace != 0 && lead == CH_ARP);
             if self.pk.thirds {
-                let k = nearest(&csc, n.pitch);
-                let third = csc[k.saturating_sub(2)];
+                let third = if self.opts.varied && n.len >= 4 && h.pcs().contains(&n.pitch.rem_euclid(12)) {
+                    self.below(n.pitch, h, true)
+                } else {
+                    csc[nearest(&csc, n.pitch).saturating_sub(2)]
+                };
                 b.note(st, late, other, tune + third, n.vel * vel * 0.8, len, false);
             }
         }
@@ -4648,7 +4954,7 @@ impl Song {
             let chords = halves(r.pick(pool));
             // the B strain sits higher
             let (lo, hi) = if k == 0 { (-3, 12) } else { (0, 15) };
-            let (mel, ans) = tavern_tune(r, &self.tv, &chords, mode, lo, hi);
+            let (mel, ans) = tavern_tune(r, &self.tv, &chords, mode, lo, hi, self.opts.varied);
             strains.push(TStrain { chords, mel, ans });
         }
         self.tv.strains = strains;
@@ -4732,6 +5038,10 @@ impl Song {
             mel.retain(|n| n.step / bs != bar);
             mel.extend(v);
             mel.sort_by_key(|n| n.step);
+        }
+        if self.opts.varied {
+            let (lo, hi) = if si == 0 { (-3, 12) } else { (0, 15) };
+            phrasing::dance_line(&mut mel, &st.chords, mode, bs, beat, lo, hi);
         }
         tavern_ornaments(r, &mut mel, 0.06 + 0.07 * rep as f32);
         self.tv.harmony = if sec.mask & L_CTR != 0 { r.pick(&[2, 5, 2]) } else { 0 };
@@ -4846,7 +5156,7 @@ impl Song {
         }
         if m & L_DRONE != 0 && i % 4 == 0 {
             let t = self.tonic_near(45);
-            let len = 4.0 * bs as f32 + 4.0;
+            let len = if self.opts.varied { ((sec.bars - i).min(4) * bs) as f32 } else { 4.0 * bs as f32 + 4.0 };
             b.note(0.0, 0.0, CH_DRONE, t, 0.6, len, false);
             b.note(0.0, 0.0, CH_DRONE, t + 7, 0.45, len, false);
         }
@@ -4927,19 +5237,28 @@ impl Song {
                 let len = n.len as f32 * 0.92;
                 let p = tune + n.pitch;
                 let j = self.rng.range(0.0, h);
+                let (above, below) = if self.opts.varied && n.grace != 0 {
+                    let scale = chord_scale(self.mode, chord_at(n.step as u32 / beat));
+                    let neighbour = |dir: i32| {
+                        (1..=12).map(|d| n.pitch + dir * d).find(|p| scale.contains(&p.rem_euclid(12))).unwrap() + tune
+                    };
+                    (neighbour(1), neighbour(-1))
+                } else {
+                    (p + if n.grace == 9 { 2 } else { n.grace as i32 }, p - 1)
+                };
                 match n.grace {
                     0 => b.note(st, j, lead, p, n.vel * vel, len, false),
                     9 => {
                         // a roll: cut, the note, a tap below, the note
                         let g = 0.045 / st_s;
-                        b.note(st, j, lead, p + 2, n.vel * vel * 0.7, g, false);
+                        b.note(st, j, lead, above, n.vel * vel * 0.7, g, false);
                         b.note(st, j + 0.045, lead, p, n.vel * vel * 0.8, g, mono);
-                        b.note(st, j + 0.09, lead, p - 1, n.vel * vel * 0.7, g, mono);
+                        b.note(st, j + 0.09, lead, below, n.vel * vel * 0.7, g, mono);
                         b.note(st, j + 0.135, lead, p, n.vel * vel, len - 0.135 / st_s, mono);
                     }
-                    g => {
+                    _ => {
                         // a cut: a grace above, slid off into the note
-                        b.note(st, j, lead, p + g as i32, n.vel * vel * 0.7, 0.05 / st_s, false);
+                        b.note(st, j, lead, above, n.vel * vel * 0.7, 0.05 / st_s, false);
                         b.note(st, j + 0.04, lead, p, n.vel * vel, len - 0.04 / st_s, mono);
                     }
                 }
@@ -5037,10 +5356,10 @@ impl Song {
         let b = halves(r.pick(pb));
         let vamp = halves(r.pick(pv));
         // the A strain comes home, the bridge (higher) ends on the dominant
-        let (am, aa) = ska_tune(r, &a, mode, SK_LO, SK_HI, true);
-        let (bm, ba) = ska_tune(r, &b, mode, SK_LO + 2, SK_HI + 2, false);
+        let (am, aa) = ska_tune(r, &a, mode, SK_LO, SK_HI, true, self.opts.varied);
+        let (bm, ba) = ska_tune(r, &b, mode, SK_LO + 2, SK_HI + 2, false, self.opts.varied);
         // the form (at the tempo a mix's drummer will pull it to)
-        let bpm = self.guest.map_or(self.bpm, |g| self.bpm + 0.6 * (MID_BPM[g] - self.bpm));
+        let bpm = self.guest.map_or(self.bpm, |g| self.bpm + 0.6 * (mid_bpm(g) - self.bpm));
         let (plan, form, solos, intro) =
             if third { (ska_third_form(r), vec![0, 1], 0, SKI_RIFF) } else { ska_form(r, 240.0 / bpm, two_tone) };
         self.plan = plan.iter().map(|x| x.0).collect();
@@ -5055,7 +5374,7 @@ impl Song {
             // the bridge's chords, and the horn break's runs over the chorus's
             let pc = if minor { SKA_TW_MIN_C } else { SKA_TW_MAJ_C };
             strains.push(SkaStrain { chords: halves(r.pick(pc)), mel: Vec::new(), ans: Vec::new() });
-            run = ska_runs(r, &strains[1].chords, mode, SK_LO, SK_HI + 2);
+            run = ska_runs(r, &strains[1].chords, mode, SK_LO, SK_HI + 2, self.opts.varied);
         }
         self.sk = Ska {
             bar_steps: 16,
@@ -5533,9 +5852,9 @@ impl Song {
     /// k) a second stab on the 16th after, softer (the organ's bubble, the
     /// guitar's double chop); spread `spread` seconds a string, top first
     /// (an upstroke). Held chords instead when `hold`, or when the sound
-    /// swells in too slowly to stab. In the first wave on the straight
-    /// off-beat, a hair behind it (the shuffle is the drums' and the
-    /// horns'), as the records have it. The last voicing back.
+    /// swells in too slowly to stab. The original first-wave part stays
+    /// straight. With more variety it shares the horns' shuffle. Returns
+    /// the last voicing.
     #[allow(clippy::too_many_arguments)]
     fn ska_offbeats(
         &mut self,
@@ -5567,18 +5886,21 @@ impl Song {
             }
             return v1;
         }
-        let swung = self.sk.two_tone || self.sk.third;
+        // First-wave guitar and organ share the drums' delayed eighth.
+        let swung = self.opts.varied || self.sk.two_tone || self.sk.third;
         // the third wave's upstroke looser
         let h = if self.sk.third && ch == CH_KEYS { 0.012 } else { h };
         for k in 0..4 {
             let st = (4 * k + 2) as f32;
             let v = if k < 2 { &v0 } else { &v1 };
             let late = if swung { self.ska_late(b, st) } else { 0.004 } + self.rng.range(0.0, h);
+            let double = twice >> k & 1 == 1;
+            let chop = if self.opts.varied && double { len.min(0.72) } else { len };
             for (j, &n) in v.iter().rev().enumerate() {
                 let vv = vel * self.rng.range(0.88, 1.0);
-                b.note(st, late + spread * j as f32, ch, n, vv, len, false);
+                b.note(st, late + spread * j as f32, ch, n, vv, chop, false);
             }
-            if twice >> k & 1 == 1 {
+            if double {
                 let late = if swung { self.ska_late(b, st + 1.0) } else { 0.004 } + self.rng.range(0.0, h);
                 for &n in v.iter() {
                     b.note(st + 1.0, late, ch, n, vel * 0.68, len * 0.8, false);
@@ -5639,6 +5961,10 @@ impl Song {
             SKH_OCT => (p - 12, low(p)),
             SKH_THIRD => (third, low(p)),
             SKH_SIXTH => (sc[k.saturating_sub(5)], low(p)),
+            SKH_TRIAD if self.opts.varied && h.pcs().contains(&p.rem_euclid(12)) => {
+                let middle = self.below(p, h, true);
+                (middle, self.below(middle, h, true))
+            }
             _ => {
                 let under = in_range(&h.pcs(), third - 9, third - 2);
                 (third, under.last().copied().unwrap_or(p - 12))
@@ -5654,9 +5980,15 @@ impl Song {
         let vel = 0.72 + 0.25 * sec.energy;
         let h = self.human;
         for k in 0..self.sk.mel.len() {
-            let n = self.sk.mel[k];
+            let mut n = self.sk.mel[k];
             if (n.step / 16) as u32 != bi {
                 continue;
+            }
+            // An anticipated downbeat may lead to a different section
+            // from the one the eight-bar head was written to repeat into.
+            if self.opts.varied && ska_half(n.step % 16, n.len) == 2 {
+                let tones = in_range(&c[2].pcs(), n.pitch - 5, n.pitch + 5);
+                n.pitch = tones[nearest(&tones, n.pitch)];
             }
             let st = (n.step % 16) as f32;
             let late = self.ska_late(b, st) + self.rng.range(0.0, h);
@@ -5706,7 +6038,11 @@ impl Song {
         if m & (L_BELL | L_ARP) != 0 {
             for k in 0..self.sk.ans.len() {
                 let n = self.sk.ans[k];
-                if (n.step / 16) as u32 != bi {
+                // Rewriting a bar on the repeat can fill the original rest.
+                if (n.step / 16) as u32 != bi
+                    || (self.opts.varied
+                        && self.sk.mel.iter().any(|call| call.step <= n.step && n.step < call.step + call.len))
+                {
                     continue;
                 }
                 let st = (n.step % 16) as f32;
@@ -5714,8 +6050,12 @@ impl Song {
                 let hc = c[ska_half(n.step % 16, n.len)];
                 let (_, under) = self.ska_voices(n.pitch, hc, SKH_TRIAD, tune);
                 let v = n.vel * vel;
-                b.note(st, late, CH_BELL, tune + n.pitch, v * 0.85, 0.8, false);
-                b.note(st, late, CH_ARP, tune + under, v * 0.8, 0.8, false);
+                if !self.opts.varied || m & L_BELL != 0 {
+                    b.note(st, late, CH_BELL, tune + n.pitch, v * 0.85, 0.8, false);
+                }
+                if !self.opts.varied || m & L_ARP != 0 {
+                    b.note(st, late, CH_ARP, tune + under, v * 0.8, 0.8, false);
+                }
             }
         }
     }
@@ -5929,7 +6269,7 @@ impl Song {
         let notes: Vec<PNote> =
             src.iter().filter(|n| n.step / 16 == bar).map(|n| PNote { step: n.step % 16, ..*n }).collect();
         let (lo, hi) = if intro { (SK_LO, SK_HI + 2) } else { (SK_LO - 7, SK_HI - 5) };
-        let fit = ska_refit(&notes, [home; 3], c, self.mode, lo, hi);
+        let fit = ska_refit(&notes, [home; 3], c, self.mode, lo, hi, self.opts.varied);
         let tune = self.tonic_near(SK_TUNE);
         let h = self.human;
         for n in &fit {
@@ -6283,7 +6623,7 @@ impl Song {
     /// of instruments one of the drummer's (now and then both).
     fn fuse(&mut self, s: &mut Synth) {
         let (Some(g), Some(x)) = (self.guest, self.scratch.as_deref()) else { return };
-        self.bpm += 0.6 * (MID_BPM[g] - self.bpm);
+        self.bpm += 0.6 * (mid_bpm(g) - self.bpm);
         s.dly.target = (self.step_len() * 3.0) as f32;
         let (bs, beats) = (self.bar_steps() as usize, (self.bar_steps() / self.beat_steps()) as usize);
         let compound = self.beat_steps() == 6;
@@ -6296,7 +6636,8 @@ impl Song {
             (to.gain, to.pan, to.rev, to.dly, to.rev2) = (from.gain, from.pan, from.rev, from.dly, from.rev2);
             (to.lp_base, to.lp) = (from.lp_base, from.lp);
         }
-        (s.r2mode, s.r2gain, s.rev2.fb, s.rev2.damp, s.gate_hold) = (x.r2mode, x.r2gain, x.rev2.fb, x.rev2.damp, x.gate_hold);
+        (s.r2mode, s.r2gain, s.rev2.fb, s.rev2.damp, s.gate_hold) =
+            (x.r2mode, x.r2gain, x.rev2.fb, x.rev2.damp, x.gate_hold);
         s.sc_rel = x.sc_rel;
         // the leveller more thorough: one genre's levels were set for its own
         // drums (techno's music under ambient's would be 6 dB down)
@@ -6322,9 +6663,15 @@ impl Song {
             AMBIENT => s.rev_wet = (s.rev_wet + 0.15).min(0.5),
             TECHNO => {
                 // everything ducking under the kick
-                for (c, d) in
-                    [(CH_BASS, 0.35), (CH_KEYS, 0.35), (CH_PAD, 0.5), (CH_ARP, 0.25), (CH_LEAD, 0.2), (CH_BELL, 0.2), (CH_DRONE, 0.3)]
-                {
+                for (c, d) in [
+                    (CH_BASS, 0.35),
+                    (CH_KEYS, 0.35),
+                    (CH_PAD, 0.5),
+                    (CH_ARP, 0.25),
+                    (CH_LEAD, 0.2),
+                    (CH_BELL, 0.2),
+                    (CH_DRONE, 0.3),
+                ] {
                     s.ch[c].duck = d;
                 }
             }
@@ -6352,6 +6699,16 @@ impl Song {
                     s.ch[CH_KICK].drums = ska_kit_punk_kick(r);
                     s.ch[CH_SNARE].drums = ska_kit_punk_snare(r);
                     (s.ch[CH_KICK].gain, s.ch[CH_SNARE].gain) = (0.45, 1.4);
+                }
+            }
+            g if is_styled(g) => {
+                // the drummer's style's pump under its kick, and its swing
+                let st = &styles_of(g)[self.sy.dstyle].1;
+                for (c, k) in [(CH_BASS, 0.8), (CH_PAD, 1.0), (CH_KEYS, 0.7), (CH_ARP, 0.5), (CH_DRONE, 0.6)] {
+                    s.ch[c].duck = (st.pump * k).min(0.9);
+                }
+                if !compound && st.swing.1 > 0.0 {
+                    self.swing = self.swing.max(r.range(st.swing.0, st.swing.1));
                 }
             }
             _ => {}
@@ -6433,6 +6790,7 @@ impl Song {
             Some(STARCONFLICT) => self.starconflict_beat(s, b, sec, m),
             Some(CELTIC) => self.celtic_beat(s, b, sec, m),
             Some(WESTERN) => self.western_beat(s, b, sec, m),
+            Some(g) if is_styled(g) => self.styled_beat(s, b, sec, m),
             Some(_) => self.tavern_drums(b, sec, m),
             None => {}
         }
@@ -6572,9 +6930,12 @@ impl Song {
         let last = (beats - 1) * beat;
         let roll = fill == 2 && (full || sec.kind == BUILD) && r.chance(0.75);
         if sec.kind != BREAK || m & L_KICK != 0 {
+            // light, under the tuba's oom (as a polka band's drummer plays
+            // it, the one a little heavier): a loud one on every beat reads
+            // as a dance track's four on the floor
             for k in 0..beats {
                 if !(waltz && k > 0) {
-                    let v = if k == 0 { 0.8 } else { 0.7 } + 0.15 * e;
+                    let v = if k == 0 { 0.2 } else { 0.14 } + 0.06 * e;
                     b.hit((k * beat) as f32, r.range(0.0, h), CH_KICK, 0, v);
                 }
             }
@@ -6933,11 +7294,11 @@ impl Song {
             let (mel, ans) = if polkeada && !fanfare {
                 // the polkeada's tunes are a polka's
                 let per_bar: Vec<Harm> = chords.iter().step_by(2).copied().collect();
-                let (mut mel, ans) = polka_tune(r, &per_bar, mode);
+                let (mut mel, ans) = polka_tune(r, &per_bar, mode, self.opts.varied);
                 polka_graces(r, &mut mel, 0.06);
                 (mel, ans)
             } else {
-                mariachi_tune(r, style, hemi, &chords, bs as u16, beat as u16, mode, fanfare, k == 1)
+                mariachi_tune(r, style, hemi, &chords, bs as u16, beat as u16, mode, fanfare, k == 1, self.opts.varied)
             };
             strains.push(MariachiStrain { chords, mel, ans });
         }
@@ -7048,14 +7409,25 @@ impl Song {
             let chord_at = |s0: u16| st.chords[bar as usize * 2 + (s0 as usize * 2 / bs as usize).min(1)];
             let fig = if style == MARIACHI_POLKA {
                 let kind = r.pick(&MID_FIGS);
-                polka_figure(r, kind, chord_at(0), mode, prev, None, PK_LO, PK_HI)
+                polka_figure(r, kind, chord_at(0), mode, prev, None, self.opts.varied)
             } else {
                 let hb = (hemi >> (bar % 4)) & 1 == 1;
                 let three = hb || (bs == 12 && beat == 4);
                 let tpl = r.pick(mariachi_rhythms(style, bs, three, false, false));
                 let mut dir = if r.bit_chance() { 1 } else { -1 };
                 let leaps = style == MARIACHI_HUAPANGO;
-                mariachi_figure(r, tpl, &chord_at, mode, prev, &mut dir, if three { 4 } else { beat }, false, None, leaps)
+                mariachi_figure(
+                    r,
+                    tpl,
+                    &chord_at,
+                    mode,
+                    prev,
+                    &mut dir,
+                    if three { 4 } else { beat },
+                    false,
+                    None,
+                    leaps,
+                )
             };
             mel.retain(|n| n.step / bs != bar);
             mel.extend(fig.iter().map(|n| PNote { step: n.step + bar * bs, ..*n }));
@@ -7217,10 +7589,21 @@ impl Song {
                 // down, down, up in a 16th, the last left ringing
                 let third = b.secs(1.0) / 3.0;
                 for j in 0..3 {
-                    let (t, l) = (late + third * j as f32, if j == 2 { len } else { 0.35 });
+                    let t = late + third * j as f32;
                     for k in 0..v.len() {
                         let p = if j == 2 { v[v.len() - 1 - k] } else { v[k] };
-                        b.note(st, t + 0.6 * gap * k as f32, ch, p, vel * if j == 0 { 0.8 } else { 1.0 }, l, false);
+                        let start = t + 0.6 * gap * k as f32;
+                        // Each sweep releases before the next. The last
+                        // one rings only to the change on the downbeat.
+                        let gate = if self.opts.varied {
+                            let end = if j == 2 { b.secs(len) } else { t + third };
+                            ((end - start) / b.secs(1.0)).max(0.05)
+                        } else if j == 2 {
+                            len
+                        } else {
+                            0.35
+                        };
+                        b.note(st, start, ch, p, vel * if j == 0 { 0.8 } else { 1.0 }, gate, false);
                     }
                 }
             }
@@ -7277,7 +7660,16 @@ impl Song {
     /// often doubled an octave up, plucked hard), the second chord's root
     /// where it changes; walking by step into the next chord when `walk` and
     /// it moves. A waltz's bar on a chord held over plays its fifth.
-    fn mariachi_bass(&mut self, b: &mut Bar, chords: [Harm; 2], next: Harm, hemi: bool, vb: bool, walk: bool, held: bool) {
+    fn mariachi_bass(
+        &mut self,
+        b: &mut Bar,
+        chords: [Harm; 2],
+        next: Harm,
+        hemi: bool,
+        vb: bool,
+        walk: bool,
+        held: bool,
+    ) {
         let (bs, style) = (self.mc.bar_steps, self.mc.style);
         // roots in the octave up from C2 (fundamentals of 65-125 Hz), the
         // octave above them doubling
@@ -7288,7 +7680,8 @@ impl Song {
             let f = r0 - 7 + (self.root + c.root + 7 - (r0 - 7)).rem_euclid(12);
             if f < lo { f + 12 } else { f }
         };
-        let (rn, roots, fifths) = (root(next), [root(chords[0]), root(chords[1])], [fifth(chords[0]), fifth(chords[1])]);
+        let (rn, roots, fifths) =
+            (root(next), [root(chords[0]), root(chords[1])], [fifth(chords[0]), fifth(chords[1])]);
         let scale = |p: i32| MODES[self.mode].contains(&(p - self.root).rem_euclid(12));
         // (16th, the fifth rather than the root)
         let pat: &[(u32, bool)] = match style {
@@ -7403,7 +7796,26 @@ impl Song {
                 .collect()
         };
         let mel = pick(&self.mc.mel);
-        let ans = pick(&self.mc.ans);
+        let mut ans = pick(&self.mc.ans);
+        if self.opts.varied
+            && let Some(call) = mel.last()
+        {
+            // Leave the attack of the last note clear even when the
+            // repeat has a newly written call.
+            ans.retain(|n| n.step >= call.step + 2);
+            // Answers were written against the end of the bar, but the
+            // first notes can sound before a mid-bar change.
+            if chords[0] != chords[1] {
+                ans = phrasing::refit(
+                    &ans,
+                    |n| (chords[1], chords[(n.step as u32 * 2 / bs) as usize]),
+                    mode,
+                    MARIACHI_LO - 7,
+                    MARIACHI_HI - 5,
+                    true,
+                );
+            }
+        }
         let trumpets = match role {
             MARIACHI_VIOLINS => false,
             MARIACHI_TRADE => (bi / 2) % 2 == 1,
@@ -7415,7 +7827,9 @@ impl Song {
         let oct = |ch: usize| if ch == CH_ARP { tro } else { 0 };
         let legato = |ch: usize| if ch == CH_ARP { 0.85 } else { 0.95 };
         let chord_at = |st: u16| chords[(st as u32 * 2 / bs).min(1) as usize];
-        let vel = 0.72 + 0.25 * sec.energy;
+        // Lean into the third bar of the phrase and ease off for the answer.
+        let arc = if self.opts.varied { [0.97, 1.0, 1.06, 0.93][bi as usize % 4] } else { 1.0 };
+        let vel = (0.72 + 0.25 * sec.energy) * arc;
         // a drone at hand (a mix's, its attack slow) cannot follow a tune: it holds
         let second = if trumpets { CH_ARP } else { CH_DRONE };
         let under = harm > 0 && m & L_CTR != 0 && (trumpets || s.ch[CH_DRONE].patch.a <= 0.08);
@@ -7425,7 +7839,16 @@ impl Song {
                 self.mariachi_note(s, b, lead, n, tune + oct(lead) + n.pitch, n.vel * vel, legato(lead), h, false);
                 if under {
                     // a sixth below too low for the second trumpet: a third above
-                    let mut p = tune + oct(lead) + mariachi_below(mode, h, n.pitch, harm);
+                    let lower = mariachi_below(mode, h, n.pitch, harm);
+                    let lower = if self.opts.varied && n.len >= 4 && h.pcs().contains(&n.pitch.rem_euclid(12)) {
+                        // Settle held thirds and sixths on the nearest member
+                        // of the chord, retaining the moving parallel lines.
+                        let tones = in_range(&h.pcs(), n.pitch - 10, n.pitch - 3);
+                        tones[nearest(&tones, lower)]
+                    } else {
+                        lower
+                    };
+                    let mut p = tune + oct(lead) + lower;
                     if second == CH_ARP && p < 55 {
                         p += 12;
                     }
@@ -7459,8 +7882,10 @@ impl Song {
                     continue;
                 }
                 let iv = q_iv(c.q);
-                let pcs: Vec<i32> =
-                    [iv[1], *iv.get(3).unwrap_or(&iv[2])].iter().map(|x| (self.root + c.root + x).rem_euclid(12)).collect();
+                let pcs: Vec<i32> = [iv[1], *iv.get(3).unwrap_or(&iv[2])]
+                    .iter()
+                    .map(|x| (self.root + c.root + x).rem_euclid(12))
+                    .collect();
                 let v = voicing_pcs(&pcs, tune - 5, tune + 9, &self.mc.sus_v, false);
                 let len = hold[hh] as f32 * bs as f32 / 2.0 + 0.5;
                 for &p in &v {
@@ -7474,7 +7899,18 @@ impl Song {
     /// A note of a tune on `ch` with its ornament (unless `plain`): a grace
     /// note, a trill or a turn (on the chord-scale's neighbours), a falsete;
     /// slid into on a mono channel (the first violins).
-    fn mariachi_note(&mut self, s: &Synth, b: &mut Bar, ch: usize, n: &PNote, p: i32, vel: f32, legato: f32, h: Harm, plain: bool) {
+    fn mariachi_note(
+        &mut self,
+        s: &Synth,
+        b: &mut Bar,
+        ch: usize,
+        n: &PNote,
+        p: i32,
+        vel: f32,
+        legato: f32,
+        h: Harm,
+        plain: bool,
+    ) {
         let mono = s.ch[ch].mono;
         let st = n.step as f32;
         let len = n.len as f32 * legato;
@@ -7495,8 +7931,22 @@ impl Song {
                 let d = 0.06;
                 let k = if g == MARIACHI_TRILL { ((len * step_s * 0.5) / d).clamp(2.0, 10.0) as usize } else { 3 };
                 for x in 0..k {
-                    let q = if g == MARIACHI_TURN { [up, p, down][x] } else if x % 2 == 0 { p } else { up };
-                    b.note(st, j + d * x as f32, ch, q, vel * if x == 0 { 1.0 } else { 0.85 }, 1.5 * d / step_s, mono && x > 0);
+                    let q = if g == MARIACHI_TURN {
+                        [up, p, down][x]
+                    } else if x % 2 == 0 {
+                        p
+                    } else {
+                        up
+                    };
+                    b.note(
+                        st,
+                        j + d * x as f32,
+                        ch,
+                        q,
+                        vel * if x == 0 { 1.0 } else { 0.85 },
+                        1.5 * d / step_s,
+                        mono && x > 0,
+                    );
                 }
                 let t = d * k as f32;
                 b.note(st, j + t, ch, p, vel, (len - t / step_s).max(0.5), mono);
@@ -7535,12 +7985,24 @@ impl Song {
                 }
             }
             if m & L_LEAD != 0 {
-                let note = PNote { step: st as u16, len: if lastn { bs as u16 - st as u16 } else { q as u16 }, pitch: p, vel: v, grace: 0 };
+                let note = PNote {
+                    step: st as u16,
+                    len: if lastn { bs as u16 - st as u16 } else { q as u16 },
+                    pitch: p,
+                    vel: v,
+                    grace: 0,
+                };
                 self.mariachi_note(s, b, CH_LEAD, &note, tune + 12 + p, v, 0.9, dom, true);
             }
         }
         if m & L_DRONE != 0 {
-            let v = voicing_pcs(&[(self.root + 11).rem_euclid(12), (self.root + 5).rem_euclid(12)], tune - 5, tune + 9, &self.mc.sus_v, false);
+            let v = voicing_pcs(
+                &[(self.root + 11).rem_euclid(12), (self.root + 5).rem_euclid(12)],
+                tune - 5,
+                tune + 9,
+                &self.mc.sus_v,
+                false,
+            );
             for &p in &v {
                 b.note(0.0, 0.0, CH_DRONE, p, 0.5, bs as f32 + 0.5, false);
             }
@@ -7587,7 +8049,13 @@ impl Song {
                 }
             }
             if m & L_LEAD != 0 {
-                let n = PNote { step: st as u16, len: len as u16, pitch: 12, vel: v, grace: if button { 0 } else { MARIACHI_TRILL } };
+                let n = PNote {
+                    step: st as u16,
+                    len: len as u16,
+                    pitch: 12,
+                    vel: v,
+                    grace: if button { 0 } else { MARIACHI_TRILL },
+                };
                 self.mariachi_note(s, b, CH_LEAD, &n, tune + 12, v, 1.0, home, false);
             }
             if m & L_DRONE != 0 {
@@ -7637,7 +8105,13 @@ impl Song {
             if fill == 2 {
                 // a redoble: taps in 16ths, louder to the bar line
                 for st in last + 1..bs {
-                    b.hit(st as f32, r.range(0.0, h), CH_KICK, 1, lift * (0.35 + 0.45 * (st - last) as f32 / acc as f32));
+                    b.hit(
+                        st as f32,
+                        r.range(0.0, h),
+                        CH_KICK,
+                        1,
+                        lift * (0.35 + 0.45 * (st - last) as f32 / acc as f32),
+                    );
                 }
             }
         }
@@ -7713,7 +8187,7 @@ impl Song {
 /// A mix's drummer, this piece: a percussion line (a bar, or two of a
 /// two-beat meter), lo-fi's kicks (A and B: 16ths of four beats, or three)
 /// and which of its snares, whether polka's tambourine plays.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Drummer {
     perc: Vec<f32>,
     perc_kind: u8,
@@ -7749,7 +8223,7 @@ struct Strain {
 }
 
 /// The polka in play.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Polka {
     strains: Vec<Strain>,
     /// per section: the strain, which time through, its first bar
@@ -7817,6 +8291,23 @@ const F_LONG: u8 = 9;
 const F_HALF: u8 = 10;
 const MID_FIGS: [u8; 8] = [F_ARP_UP, F_ARP_DOWN, F_RUN, F_RUN_HALF, F_DOTTED, F_TURN, F_QE, F_REPEAT];
 
+/// A tuba walk to the next downbeat in its actual octave. For a
+/// short move circle in from beyond the target. Work backwards from
+/// the landing so the final eighth is always a step away.
+fn polka_walk(scale: &[i32], root: i32, target: i32) -> [i32; 4] {
+    let toward = (target - root).signum();
+    let dir = if (target - root).abs() > 4 { toward } else { -toward };
+    let back = |p: i32| {
+        scale.iter().copied().filter(|&q| (p - q).signum() == dir).min_by_key(|&q| (p - q).abs()).unwrap_or(p - dir)
+    };
+    let last = back(target);
+    let beat = back(last);
+    let mid = (root + beat) / 2;
+    let passing =
+        scale.iter().copied().filter(|&p| p != root && p != beat).min_by_key(|&p| (p - mid).abs()).unwrap_or(mid);
+    [root, passing, beat, last]
+}
+
 /// One bar of tune over chord `h`, starting near `prev`: arpeggios, scale
 /// runs, repeated notes, dotted rhythms, turns, or a cadence (`target`, if
 /// given, is where a cadence lands).
@@ -7827,13 +8318,13 @@ fn polka_figure(
     mode: usize,
     prev: i32,
     target: Option<i32>,
-    lo: i32,
-    hi: i32,
+    varied: bool,
 ) -> Vec<PNote> {
+    let (lo, hi) = (PK_LO, PK_HI);
     let ct = in_range(&h.pcs(), lo, hi);
     let sc = in_range(&chord_scale(mode, h), lo, hi);
     let i = nearest(&ct, prev);
-    let at = |v: &[i32], k: isize| v[k.clamp(0, v.len() as isize - 1) as usize];
+    let at = |v: &[i32], k: isize| phrasing::run_note(v, k, varied);
     let j = nearest(&sc, ct[i]) as isize;
     let ii = i as isize;
     let up = (prev as f32) < (lo + hi) as f32 / 2.0 || r.chance(0.3);
@@ -7890,22 +8381,6 @@ fn polka_figure(
     v
 }
 
-/// A bar of tune moved onto another chord: chord tones to the nearest tone
-/// of the new chord, the rest to the nearest tone of its scale.
-fn polka_refit(notes: &[PNote], from: Harm, to: Harm, mode: usize, lo: i32, hi: i32) -> Vec<PNote> {
-    if from == to {
-        return notes.to_vec();
-    }
-    let (fc, ct, sc) = (from.pcs(), in_range(&to.pcs(), lo, hi), in_range(&chord_scale(mode, to), lo, hi));
-    notes
-        .iter()
-        .map(|n| {
-            let v = if fc.contains(&n.pitch.rem_euclid(12)) { &ct } else { &sc };
-            PNote { pitch: v[nearest(v, n.pitch)], ..*n }
-        })
-        .collect()
-}
-
 /// The melody's range and the answering instrument's, semitones about the strain's tonic.
 const PK_LO: i32 = -3;
 const PK_HI: i32 = 14;
@@ -7917,7 +8392,7 @@ const PK_AHI: i32 = 9;
 /// strain, home at its end. A sixteen-bar strain repeats its first eight with
 /// a new ending. Where the tune rests on the second beat of a cadence bar the
 /// other instrument answers.
-fn polka_tune(r: &mut Rng, chords: &[Harm], mode: usize) -> (Vec<PNote>, Vec<PNote>) {
+fn polka_tune(r: &mut Rng, chords: &[Harm], mode: usize, varied: bool) -> (Vec<PNote>, Vec<PNote>) {
     let bars = chords.len();
     let motif: [u8; 2] = r.pick(&[
         [F_RUN_HALF, F_REPEAT],
@@ -7938,9 +8413,9 @@ fn polka_tune(r: &mut Rng, chords: &[Harm], mode: usize) -> (Vec<PNote>, Vec<PNo
         let pos = b % 4;
         let fig = if b >= 8 && b < bars - 2 {
             // the second half of a long strain: its first half again
-            polka_refit(&bar_notes[b - 8], chords[b - 8], chords[b], mode, PK_LO, PK_HI)
+            phrasing::refit(&bar_notes[b - 8], |_| (chords[b - 8], chords[b]), mode, PK_LO, PK_HI, varied)
         } else if b >= 4 && pos < 2 && r.chance(0.8) {
-            polka_refit(&bar_notes[pos], chords[pos], chords[b], mode, PK_LO, PK_HI)
+            phrasing::refit(&bar_notes[pos], |_| (chords[pos], chords[b]), mode, PK_LO, PK_HI, varied)
         } else {
             let (kind, target) = match pos {
                 0 | 1 => (motif[pos], None),
@@ -7948,7 +8423,7 @@ fn polka_tune(r: &mut Rng, chords: &[Harm], mode: usize) -> (Vec<PNote>, Vec<PNo
                 _ if b == bars - 1 => (if r.chance(0.6) { F_HALF } else { F_LONG }, Some(r.pick(&[0, 12, 4]))),
                 _ => (if r.chance(0.7) { F_HALF } else { F_QUARTERS }, None),
             };
-            polka_figure(r, kind, chords[b], mode, prev, target, PK_LO, PK_HI)
+            polka_figure(r, kind, chords[b], mode, prev, target, varied)
         };
         prev = fig.last().map_or(prev, |n| n.pitch);
         bar_notes.push(fig);
@@ -7964,7 +8439,7 @@ fn polka_tune(r: &mut Rng, chords: &[Harm], mode: usize) -> (Vec<PNote>, Vec<PNo
             let ct = in_range(&h.pcs(), PK_ALO, PK_AHI);
             let sc = in_range(&chord_scale(mode, h), PK_ALO, PK_AHI);
             let start = nearest(&ct, notes[0].pitch - 7) as isize;
-            let at = |v: &[i32], k: isize| v[k.clamp(0, v.len() as isize - 1) as usize];
+            let at = |v: &[i32], k: isize| phrasing::run_note(v, k, varied);
             let fill: Vec<(u16, u16, i32)> = match r.below(3) {
                 0 => (0..4).map(|k| (4 + k as u16, 1, at(&ct, start + k))).collect(),
                 1 => {
@@ -7996,7 +8471,7 @@ fn polka_graces(r: &mut Rng, mel: &mut [PNote], p: f32) {
 }
 
 /// A strain of `bars` (8 or 16) from the plans.
-fn polka_strain(r: &mut Rng, plans: &[&str], bars: usize, key: i32, mode: usize) -> Strain {
+fn polka_strain(r: &mut Rng, plans: &[&str], bars: usize, key: i32, mode: usize, varied: bool) -> Strain {
     let mut chords = harms(r.pick(plans));
     if bars == 16 {
         // the first eight close on the dominant, the second at home
@@ -8008,7 +8483,7 @@ fn polka_strain(r: &mut Rng, plans: &[&str], bars: usize, key: i32, mode: usize)
         let second = harms(r.pick(plans));
         chords.extend(second);
     }
-    let (mut mel, ans) = polka_tune(r, &chords, mode);
+    let (mut mel, ans) = polka_tune(r, &chords, mode, varied);
     polka_graces(r, &mut mel, 0.08);
     Strain { key, mode, chords, mel, ans }
 }
@@ -8056,7 +8531,7 @@ struct TStrain {
 }
 
 /// The tavern piece in play.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Tavern {
     kind: u8,
     /// 16ths a bar and a beat
@@ -8131,7 +8606,15 @@ fn tavern_beat(
 /// bar 4 rests on a chord tone (half cadence), bar 8 comes home long. The
 /// line climbs and falls in arcs. Where it rests the answering instrument
 /// plays.
-fn tavern_tune(r: &mut Rng, t: &Tavern, chords: &[Harm], mode: usize, lo: i32, hi: i32) -> (Vec<PNote>, Vec<PNote>) {
+fn tavern_tune(
+    r: &mut Rng,
+    t: &Tavern,
+    chords: &[Harm],
+    mode: usize,
+    lo: i32,
+    hi: i32,
+    varied: bool,
+) -> (Vec<PNote>, Vec<PNote>) {
     let (bs, beat) = (t.bar_steps as u16, t.beat_steps as u16);
     let beats = bs / beat;
     let chord_at = |bar: usize, b: u16| chords[bar * 2 + ((b * 2) / beats) as usize];
@@ -8141,20 +8624,14 @@ fn tavern_tune(r: &mut Rng, t: &Tavern, chords: &[Harm], mode: usize, lo: i32, h
     for bar in 0..8 {
         let notes: Vec<PNote> = if (bar == 4 || bar == 5) && r.chance(0.8) {
             // the motif again, its notes moved onto these chords
-            bars[bar - 4]
-                .iter()
-                .map(|n| {
-                    let (from, to) = (chord_at(bar - 4, n.step / beat), chord_at(bar, n.step / beat));
-                    if from == to {
-                        *n
-                    } else {
-                        let set =
-                            if from.pcs().contains(&n.pitch.rem_euclid(12)) { to.pcs() } else { chord_scale(mode, to) };
-                        let v = in_range(&set, lo, hi);
-                        PNote { pitch: v[nearest(&v, n.pitch)], ..*n }
-                    }
-                })
-                .collect()
+            phrasing::refit(
+                &bars[bar - 4],
+                |n| (chord_at(bar - 4, n.step / beat), chord_at(bar, n.step / beat)),
+                mode,
+                lo,
+                hi,
+                varied,
+            )
         } else if bar == 3 || bar == 7 {
             // a cadence: the first beat's figure, then a long note
             let h = chord_at(bar, 0);
@@ -8203,8 +8680,11 @@ fn tavern_tune(r: &mut Rng, t: &Tavern, chords: &[Harm], mode: usize, lo: i32, h
             let sc = in_range(&chord_scale(mode, h), lo - 7, hi - 5);
             let j = nearest(&sc, notes.last().map_or(0, |n| n.pitch) - 5) as isize;
             let up = r.bit_chance();
-            for k in 0..(beats as isize * if beat == 6 { 3 } else { 2 } - 2) {
-                let p = sc[(j + if up { k } else { -k }).clamp(0, sc.len() as isize - 1) as usize];
+            // The call takes one full beat, including all three eighths
+            // of a jig. Stop the answer before the next downbeat.
+            let start = if varied { beat } else { 4 };
+            for k in 0..((bs - start) / 2) as isize {
+                let p = phrasing::run_note(&sc, j + if up { k } else { -k }, varied);
                 ans.push(PNote { step: st0 + beat + 2 * k as u16, len: 2, pitch: p, vel: 0.7, grace: 0 });
             }
         }
@@ -8491,7 +8971,9 @@ fn sounds_tavern(r: &mut Rng, s: &mut Synth) {
     ch[CH_HAT].drums = kit_trim(kit_tambourine(r), -4.8);
     ch[CH_PERC].drums = kit_spoons(r);
     ch[CH_SNARE].drums = kit_hand_clap(r);
-    mix(&mut ch[CH_KICK], 0.6, 0.0, 0.1, 0.0, 0.0);
+    // (the frame drum and the bass lighter: early-music records' low end is
+    // under a third of the whole, the melody instruments' middle over half)
+    mix(&mut ch[CH_KICK], 0.42, 0.0, 0.1, 0.0, 0.0);
     mix(&mut ch[CH_HAT], 0.3, 0.35, 0.15, 0.0, 0.0);
     mix(&mut ch[CH_PERC], 0.35, -0.35, 0.15, 0.0, 0.0);
     mix(&mut ch[CH_SNARE], 0.35, 0.1, 0.2, 0.0, 0.0);
@@ -8499,7 +8981,7 @@ fn sounds_tavern(r: &mut Rng, s: &mut Synth) {
     mix(&mut ch[CH_LEAD], 0.42, 0.1, 0.22, 0.05, 0.0);
     mix(&mut ch[CH_BELL], 0.32, 0.3, 0.22, 0.05, 0.0);
     mix(&mut ch[CH_DRONE], 0.22, -0.1, 0.2, 0.0, 0.0);
-    mix(&mut ch[CH_BASS], 0.35, 0.0, 0.1, 0.0, 0.0);
+    mix(&mut ch[CH_BASS], 0.24, 0.0, 0.1, 0.0, 0.0);
     // a room, not a hall
     s.rev.fb = r.range(0.72, 0.78);
     s.rev.damp = 0.5;
@@ -8721,7 +9203,7 @@ struct SkaStrain {
 }
 
 /// The ska piece in play.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Ska {
     /// 16ths a bar and a beat, and the meter's (and the style's) name
     bar_steps: u32,
@@ -8970,23 +9452,27 @@ fn ska_land(v: &mut [PNote], c: [Harm; 3], targets: &[i32], lo: i32, hi: i32) {
     }
 }
 
-/// A bar of a line (16ths within the bar) moved from chords `from` onto
-/// `to` (each half's, and the next bar's for a pushed note): chord tones to
-/// the nearest tone of the new chord, the rest to the nearest of its scale.
-fn ska_refit(notes: &[PNote], from: [Harm; 3], to: [Harm; 3], mode: usize, lo: i32, hi: i32) -> Vec<PNote> {
-    notes
-        .iter()
-        .map(|n| {
+/// Include the next downbeat's harmony on a pushed horn note.
+fn ska_refit(
+    notes: &[PNote],
+    from: [Harm; 3],
+    to: [Harm; 3],
+    mode: usize,
+    lo: i32,
+    hi: i32,
+    varied: bool,
+) -> Vec<PNote> {
+    phrasing::refit(
+        notes,
+        |n| {
             let k = ska_half(n.step % 16, n.len);
-            if from[k] == to[k] {
-                return *n;
-            }
-            let set =
-                if from[k].pcs().contains(&n.pitch.rem_euclid(12)) { to[k].pcs() } else { chord_scale(mode, to[k]) };
-            let v = in_range(&set, lo, hi);
-            PNote { pitch: v[nearest(&v, n.pitch)], ..*n }
-        })
-        .collect()
+            (from[k], to[k])
+        },
+        mode,
+        lo,
+        hi,
+        varied,
+    )
 }
 
 /// A strain's head: eight bars in two four-bar phrases, the first two bars
@@ -8995,7 +9481,15 @@ fn ska_refit(notes: &[PNote], from: [Harm; 3], to: [Harm; 3], mode: usize, lo: i
 /// eight home (a bridge's, on the dominant's tones). Where the head rests
 /// at a bar's end (a cadence's, mostly) the low horns answer: two or three
 /// stabs on the off-beats.
-fn ska_tune(r: &mut Rng, chords: &[Harm], mode: usize, lo: i32, hi: i32, home: bool) -> (Vec<PNote>, Vec<PNote>) {
+fn ska_tune(
+    r: &mut Rng,
+    chords: &[Harm],
+    mode: usize,
+    lo: i32,
+    hi: i32,
+    home: bool,
+    varied: bool,
+) -> (Vec<PNote>, Vec<PNote>) {
     let ch = |bar: usize| [chords[bar * 2], chords[bar * 2 + 1], chords[(bar * 2 + 2) % chords.len()]];
     let motif = [r.pick(SKA_CELLS), r.pick(SKA_CELLS)];
     let mut bars: Vec<Vec<PNote>> = Vec::with_capacity(8);
@@ -9003,7 +9497,7 @@ fn ska_tune(r: &mut Rng, chords: &[Harm], mode: usize, lo: i32, hi: i32, home: b
     let mut dir = if prev > (lo + hi) / 2 { -1 } else { 1 };
     for bar in 0..8 {
         let notes = if (bar == 4 || bar == 5) && r.chance(0.85) {
-            ska_refit(&bars[bar - 4], ch(bar - 4), ch(bar), mode, lo, hi)
+            ska_refit(&bars[bar - 4], ch(bar - 4), ch(bar), mode, lo, hi, varied)
         } else if bar == 3 || bar == 7 {
             let cell = r.pick(SKA_CADENCE);
             let mut v = ska_figure(r, cell, ch(bar), mode, prev, &mut dir, lo, hi);
@@ -9045,7 +9539,7 @@ fn ska_tune(r: &mut Rng, chords: &[Harm], mode: usize, lo: i32, hi: i32, home: b
                     1 => (j + 1 == k) as isize,
                     _ => 1 - j as isize,
                 };
-                let pitch = ct[(j0 + d).clamp(0, ct.len() as isize - 1) as usize];
+                let pitch = phrasing::run_note(&ct, j0 + d, varied);
                 ans.push(PNote { step: st0 + st, len: 1, pitch, vel: if j + 1 == k { 0.95 } else { 0.85 }, grace: 0 });
             }
         }
@@ -9082,14 +9576,14 @@ fn ska_riff(r: &mut Rng, home: Harm, mode: usize, lo: i32, hi: i32, cells: &[&[(
 /// The third wave's horn break: eight bars of runs over a strain's chords
 /// (the first two bars back in the fifth and sixth, fitted to theirs), each
 /// four-bar phrase closing on a long note.
-fn ska_runs(r: &mut Rng, chords: &[Harm], mode: usize, lo: i32, hi: i32) -> Vec<PNote> {
+fn ska_runs(r: &mut Rng, chords: &[Harm], mode: usize, lo: i32, hi: i32, varied: bool) -> Vec<PNote> {
     let ch = |bar: usize| [chords[bar * 2], chords[bar * 2 + 1], chords[(bar * 2 + 2) % chords.len()]];
     let mut bars: Vec<Vec<PNote>> = Vec::with_capacity(8);
     let mut prev = r.pick(&[0, 4, 7, 12]).clamp(lo, hi);
     let mut dir = if prev > (lo + hi) / 2 { -1 } else { 1 };
     for bar in 0..8 {
         let notes = if (bar == 4 || bar == 5) && r.chance(0.7) {
-            ska_refit(&bars[bar - 4], ch(bar - 4), ch(bar), mode, lo, hi)
+            ska_refit(&bars[bar - 4], ch(bar - 4), ch(bar), mode, lo, hi, varied)
         } else {
             let cell = if bar % 4 == 3 { r.pick(SKA_CADENCE) } else { r.pick(SKA_TW_RUNS) };
             ska_figure(r, cell, ch(bar), mode, prev, &mut dir, lo, hi)
@@ -9817,7 +10311,17 @@ fn ska_rec_trim(style: u8, ch: usize) -> f32 {
 fn ska_rec_more(style: u8, ch: usize, p: &Patch) -> f32 {
     let is = |key: &str| rec_is(p.samp, key);
     let lp = p.filter;
+    // (a recording standing in for a SoundFont preset, `samples::GM_RECORDED`'s:
+    // the skank's guitars, 2026-11-12, over 12 seeds' first 100 s, the
+    // channel alone. `loudness` passes over a note's first 30 ms, where the
+    // SoundFont's muted guitar had most of its sound: it was levelled 9.8 dB
+    // up, the chop's balance was set there, and a recording that speaks
+    // after 20 ms is levelled as it sounds)
+    let stands = |key: &str| is(key) && samples::stands_in(key);
     let db = match (ch, style) {
+        (CH_KEYS, _) if stands("Palm Muted Guitar") => 8.8,
+        (CH_KEYS, SKS_FIRST | SKS_TWO) if stands("Funk Guitar") => 4.0,
+        (CH_DRONE, SKS_THIRD) if stands("Distortion Guitar") || stands("Overdrive Guitar") => -1.8,
         (CH_PAD, SKS_TWO) if is("Accordion") => 2.2,
         (CH_PAD, SKS_THIRD) if is("tenor_sax:auto") => 6.5,
         (CH_LEAD, SKS_TWO) if is("harmonica:sus") => 3.8,
@@ -10217,6 +10721,8 @@ fn new_bass(r: &mut Rng, mode: usize, style: u8) -> [Step; 16] {
 
 fn mix(c: &mut Channel, gain: f32, pan: f32, rev: f32, dly: f32, duck: f32) {
     c.gain = gain;
+    c.chorus = 0.0;
+    c.double = 0.0;
     c.pan = pan;
     c.rev = rev;
     c.dly = dly;
@@ -10362,13 +10868,36 @@ fn loudness_in(p: &Patch, note: f32, bank: Option<&Bank>) -> f32 {
 /// choruses and bridges the other, give or take), and two kits for each drum
 /// channel; swapped at section boundaries, each note keeping the patch it
 /// began with. (And the note each tonal pair was levelled at.)
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Band {
     tones: Vec<(usize, [Patch; 2], f32)>,
     kits: Vec<(usize, [Vec<DrumPatch>; 2])>,
 }
 
 /// `p` brought to the loudness of `orig` at `note`.
+/// The vibrato each recording has of its own, held: its pitch's standard
+/// deviation in cents, as `vibrato_survey` measures it.
+const OWN_VIOLINS: f32 = 4.1;
+const OWN_VIOLIN: f32 = 9.8;
+const OWN_GM_VIOLIN: f32 = 13.1;
+const OWN_TRUMPET: f32 = 9.5;
+const OWN_GM_TRUMPET: f32 = 5.4;
+
+/// A recording (`q`) played with the vibrato its synthesiser's patch `p`
+/// asks for (`vib`, a sine's depth in semitones, at `vib_rate`), less what
+/// the recording has of its own (`own`, cents): the two add as their
+/// squares do. Most recordings are near straight (a section's players blur
+/// theirs; a held trumpet's is 2 cents), and a style's (mariachi's violins
+/// and trumpets, a film score's) is wide. The synthesiser's patch as it is.
+fn add_vib(q: Patch, p: &Patch, own: f32) -> Patch {
+    if q.samp == 0 {
+        return q;
+    }
+    let want = p.vib * 100.0 / std::f32::consts::SQRT_2;
+    let add = (want * want - own * own).max(0.0).sqrt() * std::f32::consts::SQRT_2 / 100.0;
+    Patch { vib: add, vib_rate: p.vib_rate, ..q }
+}
+
 fn levelled(orig: &Patch, note: f32, p: Patch) -> Patch {
     Patch { gain: p.gain * (loudness(orig, note) / loudness(&p, note)).clamp(0.2, 5.0), ..p }
 }
@@ -11323,6 +11852,11 @@ fn rec_kit_db(v: Vec<DrumPatch>, ids: &[(Option<u16>, f32)]) -> Vec<DrumPatch> {
 
 /// A CC0 multi's articulation when it is installed, else the SoundFont's
 /// preset `gm`.
+/// The SoundFont kit's own piece (where a recorded kit stands in for the kit).
+fn sf_drum(kit: &str, key: u8) -> Option<u16> {
+    samples::drum(&format!("{kit} (SoundFont)"), key).or_else(|| samples::drum(kit, key))
+}
+
 fn multi_or(instrument: &str, articulation: &str, gm: &str) -> Option<u16> {
     samples::multi(instrument, articulation).or_else(|| samples::gm(gm))
 }
@@ -11796,8 +12330,11 @@ fn bass_upright_synth(r: &mut Rng) -> Patch {
     }
 }
 
+/// An upright bass, plucked: a jazz player's double bass where its
+/// recordings are in, else the orchestra's contrabass, pizzicato.
 fn bass_upright(r: &mut Rng) -> Patch {
-    rec(bass_upright_synth(r), multi_or("contrabass", "pizz", "Acoustic Bass"), 40.0)
+    let id = samples::multi("bass_upright", "pluck").or_else(|| multi_or("contrabass", "pizz", "Acoustic Bass"));
+    rec(bass_upright_synth(r), id, 40.0)
 }
 
 /// A soft synthesiser bass; recorded, Synth Bass 2 (a synthesiser's bass,
@@ -12843,6 +13380,7 @@ fn palette(g: usize, ch: usize) -> Option<&'static [(&'static str, Make)]> {
         (CELTIC, CH_KEYS | CH_PAD) => P_CE_STRUM,
         (CELTIC, CH_DRONE) => P_CE_DRONE,
         (CELTIC, CH_BASS) => P_CE_BASS,
+        (g, _) if is_styled(g) => return palette_styled(g, ch),
         _ => return None,
     })
 }
@@ -12891,6 +13429,7 @@ fn kit_palette(g: usize, ch: usize) -> Option<&'static [(&'static str, MakeKit)]
         (CELTIC, CH_KICK) => K_CE_KICK,
         (CELTIC, CH_SNARE) => K_CE_SNARE,
         (CELTIC, CH_PERC) => K_CE_PERC,
+        (g, _) if is_styled(g) => return kit_palette_styled(g, ch),
         _ => return None,
     })
 }
@@ -12918,6 +13457,10 @@ fn sounds(g: usize, r: &mut Rng, s: &mut Synth) {
         STARCONFLICT => sounds_starconflict(r, s),
         CELTIC => sounds_celtic(r, s),
         WESTERN => sounds_western(r, s),
+        g if is_styled(g) => {
+            let k = pick_style(g, r);
+            sounds_style(&styles_of(g)[k].1, r, s)
+        }
         _ => sounds_tavern(r, s),
     }
 }
@@ -13270,7 +13813,8 @@ fn sounds_synthwave(r: &mut Rng, s: &mut Synth) {
     // trimmed as techno's are (kick +5.2, snares +5.2, hats +1.8,
     // percussion +1.5, crash +7.1 dB)
     let kick_ = vec![kick(r, (170.0, 220.0), (50.0, 58.0), (0.45, 0.6), 0.2, 0.5)];
-    ch[CH_KICK].drums = kit_trim(rec_kit(kick_, &[samples::drum("Power", 36)]), 5.2);
+    // (the SoundFont's own kick and snare: synthwave's sound, gated, was set on them)
+    ch[CH_KICK].drums = kit_trim(rec_kit(kick_, &[sf_drum("Power", 36)]), 5.2);
     let snare = DrumPatch {
         tone: 0.6,
         f0: 240.0,
@@ -13288,7 +13832,7 @@ fn sounds_synthwave(r: &mut Rng, s: &mut Synth) {
         ..DRUM
     };
     let d808 = |k: u8| samples::drum("TR-808", k);
-    let snares = [samples::drum("Room", 38), samples::drum("Room", 40)];
+    let snares = [sf_drum("Room", 38), sf_drum("Room", 40)];
     ch[CH_SNARE].drums = kit_trim(rec_kit(vec![snare, DrumPatch { ndec: 0.15, ..snare }], &snares), 5.2);
     let hats_ = [samples::drum("Electronic", 42), samples::drum("Electronic", 46)];
     ch[CH_HAT].drums = kit_trim(rec_kit(hats(r, 8500.0, 0.04, 0.3, 0.25, 0.75), &hats_), 1.8);
@@ -13393,16 +13937,26 @@ fn sounds_synthwave(r: &mut Rng, s: &mut Synth) {
     };
     ch[CH_BELL].patch = rec(bell, samples::gm("FM Electric Piano"), 64.0);
     mix(&mut ch[CH_BELL], 0.3, r.range(-0.4, 0.4), 0.4, 0.35, 0.2);
-    mix(&mut ch[CH_KICK], 0.8, 0.0, 0.0, 0.0, 0.0);
+    // (the pads and leads forward, the bass and kick back, as synthwave's
+    // records have them: their middle a third of the whole, against our
+    // first balance's tenth under a heavy low end)
+    mix(&mut ch[CH_KICK], 0.6, 0.0, 0.0, 0.0, 0.0);
     mix(&mut ch[CH_SNARE], 0.4, 0.0, 0.15, 0.0, 0.0);
     ch[CH_SNARE].rev2 = 0.9;
     mix(&mut ch[CH_HAT], 1.0, 0.2, 0.1, 0.0, 0.0);
     mix(&mut ch[CH_PERC], 0.4, -0.15, 0.3, 0.0, 0.0);
     mix(&mut ch[CH_CYM], 0.45, -0.2, 0.3, 0.0, 0.0);
-    mix(&mut ch[CH_BASS], 0.6, 0.0, 0.05, 0.0, 0.25);
-    mix(&mut ch[CH_PAD], 0.42, 0.0, 0.45, 0.0, 0.5);
-    mix(&mut ch[CH_ARP], 0.36, r.range(-0.3, 0.3), 0.3, 0.4, 0.2);
-    mix(&mut ch[CH_LEAD], 0.28, 0.0, 0.35, 0.3, 0.0);
+    mix(&mut ch[CH_BASS], 0.42, 0.0, 0.05, 0.0, 0.25);
+    mix(&mut ch[CH_PAD], 0.55, 0.0, 0.45, 0.0, 0.5);
+    mix(&mut ch[CH_ARP], 0.42, r.range(-0.3, 0.3), 0.3, 0.4, 0.2);
+    mix(&mut ch[CH_LEAD], 0.34, 0.0, 0.35, 0.3, 0.0);
+    // the polysynth's chorus on the pad, the lead, the arpeggio and the
+    // glass: the width synthwave's records have (their side a fifth of
+    // the whole, against a mono-ish 4% without it)
+    ch[CH_PAD].chorus = 0.9;
+    ch[CH_LEAD].chorus = 0.55;
+    ch[CH_ARP].chorus = 0.6;
+    ch[CH_BELL].chorus = 0.5;
     s.rev.fb = r.range(0.85, 0.9);
     s.rev.damp = 0.3;
     s.rev_wet = 0.3;
@@ -13596,6 +14150,9 @@ fn sounds_lofi(r: &mut Rng, s: &mut Synth) {
     s.fx.hiss = r.range(0.002, 0.005);
     s.fx.wind_to = 0.0;
     s.m.set_lp(r.range(7000.0, 9500.0));
+    // brighter below that: lo-fi's records keep about 3% of their energy
+    // between 2 and 8 kHz (ours a tenth of that, all but muffled)
+    s.m.set_tilt(0.0, 5.0);
     s.m.wow_to = r.range(0.0004, 0.0008) * SR;
     s.m.wrate = r.range(0.35, 0.7);
     s.m.gain = 1.4;
@@ -13843,12 +14400,8 @@ const MARIACHI_MIN_A: &[&str] = &[
     "i V7 i V7 iv i V7 i",
     "i I7 iv iv V7 V7 i i",
 ];
-const MARIACHI_MIN_B: &[&str] = &[
-    "iv iv i i V7 V7 i i",
-    "I7 iv V7 i I7 iv V7 i",
-    "bVI bVI V7 V7 iv i V7 i",
-    "iv V7 i bVI iv i V7 i",
-];
+const MARIACHI_MIN_B: &[&str] =
+    &["iv iv i i V7 V7 i i", "I7 iv V7 i I7 iv V7 i", "bVI bVI V7 V7 iv i V7 i", "iv V7 i bVI iv i V7 i"];
 const MARIACHI_MIN_C: &[&str] = &[
     "bIII bIII bVII7 bVII7 bIII bIII V7 V7",
     "bVII7 bVII7 bIII bIII iv iv V7 V7",
@@ -13879,7 +14432,7 @@ struct MariachiSection {
 }
 
 /// The mariachi piece in play.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Mariachi {
     /// 16ths a bar and a beat, the meter's name, the style
     bar_steps: u32,
@@ -13928,7 +14481,9 @@ fn mariachi_manico(style: u8, hemi: bool, guitar: bool, alt: bool) -> &'static [
         (MARIACHI_SON, _, false, false) => {
             &[(0, D, 1.0), (2, U, 0.5), (4, D, 0.72), (6, D, 0.95), (8, C, 0.62), (10, U, 0.5)]
         }
-        (MARIACHI_SON, _, false, true) => &[(0, D, 1.0), (2, C, 0.6), (4, U, 0.5), (6, D, 0.95), (8, C, 0.6), (10, U, 0.5)],
+        (MARIACHI_SON, _, false, true) => {
+            &[(0, D, 1.0), (2, C, 0.6), (4, U, 0.5), (6, D, 0.95), (8, C, 0.6), (10, U, 0.5)]
+        }
         (MARIACHI_SON, _, true, _) => &[(0, D, 0.9), (4, U, 0.45), (6, D, 0.85), (10, U, 0.45)],
         (MARIACHI_HUAPANGO, _, false, false) => &[
             (0, D, 1.0),
@@ -13941,14 +14496,23 @@ fn mariachi_manico(style: u8, hemi: bool, guitar: bool, alt: bool) -> &'static [
             (9, U, 0.4),
             (10, C, 0.55),
         ],
-        (MARIACHI_HUAPANGO, _, false, true) => {
-            &[(0, D, 1.0), (2, U, 0.45), (3, D, 0.6), (4, C, 0.6), (6, D, 0.95), (8, U, 0.45), (9, D, 0.6), (10, C, 0.6)]
-        }
+        (MARIACHI_HUAPANGO, _, false, true) => &[
+            (0, D, 1.0),
+            (2, U, 0.45),
+            (3, D, 0.6),
+            (4, C, 0.6),
+            (6, D, 0.95),
+            (8, U, 0.45),
+            (9, D, 0.6),
+            (10, C, 0.6),
+        ],
         (MARIACHI_HUAPANGO, _, true, _) => &[(0, D, 0.85), (3, U, 0.4), (6, D, 0.8), (9, U, 0.4)],
         (MARIACHI_VALS, _, false, false) => &[(0, C, 0.35), (4, D, 0.85), (6, U, 0.45), (8, D, 0.8), (10, U, 0.45)],
         (MARIACHI_VALS, _, false, true) => &[(4, D, 0.85), (6, U, 0.4), (8, D, 0.8), (10, C, 0.5), (11, U, 0.35)],
         (MARIACHI_VALS, _, true, _) => &[(4, D, 0.7), (8, D, 0.65)],
-        (MARIACHI_POLKA, _, false, false) => &[(0, C, 0.35), (2, D, 0.85), (3, U, 0.4), (4, C, 0.35), (6, D, 0.85), (7, U, 0.4)],
+        (MARIACHI_POLKA, _, false, false) => {
+            &[(0, C, 0.35), (2, D, 0.85), (3, U, 0.4), (4, C, 0.35), (6, D, 0.85), (7, U, 0.4)]
+        }
         (MARIACHI_POLKA, _, false, true) => &[(2, D, 0.85), (3, U, 0.45), (6, D, 0.85), (7, U, 0.45)],
         (MARIACHI_POLKA, _, true, _) => &[(2, D, 0.7), (6, D, 0.7)],
         // the bolero's: down and up on the eighths, now and then (and the
@@ -13995,8 +14559,17 @@ fn mariachi_manico(style: u8, hemi: bool, guitar: bool, alt: bool) -> &'static [
 fn mariachi_rhythms(style: u8, bs: u16, three: bool, cadence: bool, fanfare: bool) -> &'static [&'static [(u16, u16)]] {
     match (bs, three, cadence, fanfare) {
         (8, _, true, _) => &[&[(0, 1), (1, 1), (2, 6)], &[(0, 2), (2, 6)], &[(0, 4), (4, 4)]],
-        (8, _, _, true) => &[&[(0, 1), (1, 1), (2, 2), (4, 1), (5, 1), (6, 2)], &[(0, 3), (3, 1), (4, 4)], &[(0, 1), (1, 1), (2, 2), (4, 4)]],
-        (8, _, _, _) => &[&[(0, 2), (2, 2), (4, 2), (6, 2)], &[(0, 4), (4, 2), (6, 2)], &[(0, 3), (3, 1), (4, 4)], &[(0, 2), (2, 2), (4, 4)]],
+        (8, _, _, true) => &[
+            &[(0, 1), (1, 1), (2, 2), (4, 1), (5, 1), (6, 2)],
+            &[(0, 3), (3, 1), (4, 4)],
+            &[(0, 1), (1, 1), (2, 2), (4, 4)],
+        ],
+        (8, _, _, _) => &[
+            &[(0, 2), (2, 2), (4, 2), (6, 2)],
+            &[(0, 4), (4, 2), (6, 2)],
+            &[(0, 3), (3, 1), (4, 4)],
+            &[(0, 2), (2, 2), (4, 4)],
+        ],
         (16, _, true, true) => &[&[(0, 1), (1, 1), (2, 2), (4, 12)], &[(0, 3), (3, 1), (4, 12)]],
         (16, _, true, _) => &[&[(0, 4), (4, 4), (8, 8)], &[(0, 2), (2, 2), (4, 12)], &[(0, 16)], &[(0, 6), (6, 10)]],
         (16, _, _, true) => &[
@@ -14014,9 +14587,15 @@ fn mariachi_rhythms(style: u8, bs: u16, three: bool, cadence: bool, fanfare: boo
             &[(2, 2), (4, 4), (8, 2), (10, 6)],
         ],
         (_, true, true, _) => &[&[(0, 4), (4, 8)], &[(0, 2), (2, 2), (4, 8)], &[(0, 12)]],
-        (_, false, true, _) if style == MARIACHI_HUAPANGO => &[&[(0, 2), (2, 2), (4, 8)], &[(0, 12)], &[(0, 4), (4, 8)]],
+        (_, false, true, _) if style == MARIACHI_HUAPANGO => {
+            &[&[(0, 2), (2, 2), (4, 8)], &[(0, 12)], &[(0, 4), (4, 8)]]
+        }
         (_, false, true, _) => &[&[(0, 2), (2, 2), (4, 2), (6, 6)], &[(0, 4), (4, 2), (6, 6)], &[(0, 6), (6, 6)]],
-        (_, true, _, true) => &[&[(0, 1), (1, 1), (2, 2), (4, 4), (8, 4)], &[(0, 3), (3, 1), (4, 4), (8, 4)], &[(0, 2), (2, 2), (4, 2), (6, 2), (8, 4)]],
+        (_, true, _, true) => &[
+            &[(0, 1), (1, 1), (2, 2), (4, 4), (8, 4)],
+            &[(0, 3), (3, 1), (4, 4), (8, 4)],
+            &[(0, 2), (2, 2), (4, 2), (6, 2), (8, 4)],
+        ],
         (_, false, _, true) => &[
             &[(0, 1), (1, 1), (2, 2), (4, 2), (6, 2), (8, 4)],
             &[(0, 2), (2, 2), (4, 2), (6, 6)],
@@ -14084,7 +14663,8 @@ fn mariachi_figure(
         let h = chord_at(st);
         let ct = in_range(&h.pcs(), lo, hi);
         let strong = st % beat == 0 || len >= beat;
-        let along = |v: &[i32], from: i32, by: i32| v[(nearest(v, from) as i32 + by).clamp(0, v.len() as i32 - 1) as usize];
+        let along =
+            |v: &[i32], from: i32, by: i32| v[(nearest(v, from) as i32 + by).clamp(0, v.len() as i32 - 1) as usize];
         p = match land {
             Some(goal) if k + 1 == tpl.len() => ct[nearest(&ct, goal)],
             _ if fanfare => {
@@ -14134,23 +14714,6 @@ fn mariachi_figure(
     v
 }
 
-/// A bar of tune moved onto other chords: the tones of its chord to the
-/// nearest of the new one's, the rest to the nearest of its scale.
-fn mariachi_refit(notes: &[PNote], from: &dyn Fn(u16) -> Harm, to: &dyn Fn(u16) -> Harm, mode: usize) -> Vec<PNote> {
-    notes
-        .iter()
-        .map(|n| {
-            let (f, t) = (from(n.step), to(n.step));
-            if f == t {
-                return *n;
-            }
-            let set = if f.pcs().contains(&n.pitch.rem_euclid(12)) { t.pcs() } else { chord_scale(mode, t) };
-            let v = in_range(&set, MARIACHI_LO, MARIACHI_HI);
-            PNote { pitch: v[nearest(&v, n.pitch)], ..*n }
-        })
-        .collect()
-}
-
 /// A strain's tune: four-bar phrases, the first two bars a motif that comes
 /// back fitted to the chords in bars 5 and 6, bar 4 resting (a half
 /// cadence), bar 8 home; a sixteen-bar strain's first eight close on the
@@ -14170,6 +14733,7 @@ fn mariachi_tune(
     mode: usize,
     fanfare: bool,
     high: bool,
+    varied: bool,
 ) -> (Vec<PNote>, Vec<PNote>) {
     let bars = chords.len() / 2;
     let chord_at = |bar: usize, st: u16| chords[bar * 2 + (st as usize * 2 / bs as usize).min(1)];
@@ -14190,7 +14754,14 @@ fn mariachi_tune(
             None
         };
         let notes = match back {
-            Some(src) => mariachi_refit(&out[src], &|st| chord_at(src, st), &|st| chord_at(bar, st), mode),
+            Some(src) => phrasing::refit(
+                &out[src],
+                |n| (chord_at(src, n.step), chord_at(bar, n.step)),
+                mode,
+                MARIACHI_LO,
+                MARIACHI_HI,
+                varied,
+            ),
             None => {
                 let tpl = r.pick(mariachi_rhythms(style, bs, three, cad, fanfare));
                 // home at the end (a fanfare's end, and a part's on the
@@ -14233,7 +14804,13 @@ fn mariachi_tune(
         let n = ((bs - start) / q).min(8);
         // up or down, whichever has room; turning back at the range's edge
         let (top, room) = (v.len() as isize - 1, n as isize - 1);
-        let up = if j + room > top { false } else if j - room < 0 { true } else { r.bit_chance() };
+        let up = if j + room > top {
+            false
+        } else if j - room < 0 {
+            true
+        } else {
+            r.bit_chance()
+        };
         for k in 0..n as isize {
             let mut i = j + if up { k } else { -k };
             if i > top {
@@ -14242,7 +14819,13 @@ fn mariachi_tune(
                 i = -i;
             }
             let pitch = v[i.clamp(0, top) as usize];
-            ans.push(PNote { step: st0 + start + k as u16 * q, len: q, pitch, vel: 0.72 + r.range(-0.04, 0.04), grace: 0 });
+            ans.push(PNote {
+                step: st0 + start + k as u16 * q,
+                len: q,
+                pitch,
+                vel: 0.72 + r.range(-0.04, 0.04),
+                grace: 0,
+            });
         }
     }
     (mel, ans)
@@ -14415,17 +14998,7 @@ fn mariachi_guitar(r: &mut Rng) -> Patch {
 }
 
 fn mariachi_requinto(r: &mut Rng) -> Patch {
-    Patch {
-        filter: false,
-        ks: r.range(1.0, 1.4),
-        ks_tone: 0.78,
-        a: 0.001,
-        d: 3.0,
-        s: 1.0,
-        r: 0.1,
-        gain: 0.48,
-        ..PATCH
-    }
+    Patch { filter: false, ks: r.range(1.0, 1.4), ks_tone: 0.78, a: 0.001, d: 3.0, s: 1.0, r: 0.1, gain: 0.48, ..PATCH }
 }
 
 fn mariachi_guitarron(r: &mut Rng) -> Patch {
@@ -14478,6 +15051,12 @@ fn mariachi_sampled(p: Patch, id: Option<u16>, gain: f32) -> Patch {
     }
 }
 
+/// `mariachi_sampled`, with the vibrato `p` asks for that the recording
+/// lacks (`own`: see `add_vib`).
+fn mariachi_vib(p: Patch, id: Option<u16>, gain: f32, own: f32) -> Patch {
+    add_vib(mariachi_sampled(p, id, gain), &p, own)
+}
+
 /// A kit's kinds played by recordings (an id and a gain for each; None,
 /// or a kind past the list, keeps its synthesised hit).
 fn mariachi_kit_sampled(kit: Vec<DrumPatch>, recs: &[(Option<u16>, f32)]) -> Vec<DrumPatch> {
@@ -14490,30 +15069,30 @@ fn mariachi_kit_sampled(kit: Vec<DrumPatch>, recs: &[(Option<u16>, f32)]) -> Vec
 
 /// The first violins: a section (spiccato on short notes, held with vibrato).
 fn mariachi_rec_violins(r: &mut Rng) -> Patch {
-    mariachi_sampled(mariachi_violins(r), samples::multi("violins", "auto"), 0.38)
+    mariachi_vib(mariachi_violins(r), samples::multi("violins", "auto"), 0.38, OWN_VIOLINS)
 }
 
 /// The section held through every note (sweeter, slower to speak).
 fn mariachi_rec_violins_sweet(r: &mut Rng) -> Patch {
-    mariachi_sampled(mariachi_violins_sweet(r), samples::multi("violins", "sus"), 0.31)
+    mariachi_vib(mariachi_violins_sweet(r), samples::multi("violins", "sus"), 0.31, OWN_VIOLINS)
 }
 
 /// The second violins: fewer players (a solo violin's recording).
 fn mariachi_rec_violins2(r: &mut Rng) -> Patch {
-    mariachi_sampled(mariachi_violins(r), samples::multi("violin", "auto"), 0.3)
+    mariachi_vib(mariachi_violins(r), samples::multi("violin", "auto"), 0.3, OWN_VIOLIN)
 }
 
 fn mariachi_rec_violins_long(r: &mut Rng) -> Patch {
-    mariachi_sampled(mariachi_violins_long(r), samples::multi("violin", "sus"), 0.14)
+    mariachi_vib(mariachi_violins_long(r), samples::multi("violin", "sus"), 0.14, OWN_VIOLIN)
 }
 
 /// The violas: the SoundFont's violin, another player.
 fn mariachi_rec_viola(r: &mut Rng) -> Patch {
-    mariachi_sampled(mariachi_viola(r), samples::gm("Violin"), 0.17)
+    mariachi_vib(mariachi_viola(r), samples::gm("Violin"), 0.17, OWN_GM_VIOLIN)
 }
 
 fn mariachi_rec_fiddle(r: &mut Rng) -> Patch {
-    mariachi_sampled(fiddle_synth(r), samples::gm("Fiddle"), 0.15)
+    mariachi_vib(fiddle_synth(r), samples::gm("Fiddle"), 0.15, OWN_GM_VIOLIN)
 }
 
 fn mariachi_rec_strings(r: &mut Rng) -> Patch {
@@ -14522,7 +15101,7 @@ fn mariachi_rec_strings(r: &mut Rng) -> Patch {
 
 /// The trumpets: staccato on short notes, held with vibrato.
 fn mariachi_rec_trumpet(r: &mut Rng) -> Patch {
-    mariachi_sampled(mariachi_trumpet(r), samples::multi("trumpet", "auto"), 0.245)
+    mariachi_vib(mariachi_trumpet(r), samples::multi("trumpet", "auto"), 0.245, OWN_TRUMPET)
 }
 
 /// The flugelhorns' place: a trumpet held straight, no vibrato.
@@ -14532,7 +15111,7 @@ fn mariachi_rec_flugel(r: &mut Rng) -> Patch {
 
 /// Other trumpets: the SoundFont's.
 fn mariachi_rec_trumpets(r: &mut Rng) -> Patch {
-    mariachi_sampled(trumpet_synth(r), samples::gm("Trumpet"), 0.2)
+    mariachi_vib(trumpet_synth(r), samples::gm("Trumpet"), 0.2, OWN_GM_TRUMPET)
 }
 
 fn mariachi_rec_muted(r: &mut Rng) -> Patch {
@@ -14920,6 +15499,31 @@ fn sounds_mariachi(r: &mut Rng, s: &mut Synth) {
     s.m.target = 0.23;
 }
 
+// ---------------------------------------------------------------- how it is made
+
+/// How the music is made, besides its genre and seed (musicbox, where this
+/// engine grew up after it left fleece, lets a listener choose; fleece plays
+/// `PLAYED`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Opts {
+    /// each genre's mix as an optimiser tuned it against real recordings,
+    /// where it was (`tuned::TUNED`), else as written
+    pub tuned: bool,
+    /// written with more variety and closer phrasing: more beats, chords,
+    /// players and ways to draw on in each genre, tunes that follow the
+    /// chords and change as they come round, parts that sit out (see
+    /// music/varied.rs, music/phrasing.rs)
+    pub varied: bool,
+}
+
+/// How fleece's music is made.
+const PLAYED: Opts = Opts { tuned: true, varied: true };
+
+/// The optimiser's settings for the genre `writer`.
+fn tuning(writer: usize) -> Option<[f32; tuned::NKNOBS]> {
+    tuned::TUNED.get(writer).copied().flatten()
+}
+
 // ---------------------------------------------------------------- the engine
 
 /// A genre's music: the composer writing a bar at a time, the synthesiser playing it.
@@ -14943,7 +15547,12 @@ impl Engine {
     fn new(genre: usize, seed: u64) -> Engine {
         let genre = canon(genre);
         let mut syn = Synth::new(genre);
-        let song = Song::new(genre, seed, &mut syn);
+        if PLAYED.tuned
+            && let Some(t) = tuning(parts(genre).0)
+        {
+            syn.tune(&t);
+        }
+        let song = Song::with(genre, seed, &mut syn, PLAYED);
         Engine { genre, syn, song, ev: Vec::with_capacity(1024), evi: 0, t: 0, pos: 0.0, cur: (0.0, 1.0), done: false }
     }
 
@@ -15322,6 +15931,7 @@ fn end_tail(genre: usize) -> f64 {
         TECHNO | SYNTHWAVE => 2.5,
         // the gong ageng's ring
         INDONESIAN => 6.0,
+        YOGA | ORCHESTRA | WORSHIP => 6.0,
         _ => 3.5,
     }
 }
@@ -15580,10 +16190,30 @@ mod tests {
         for id in (0..IDS).filter(|&id| canon(id) == id) {
             for seed in 0..12u64 {
                 let mut syn = Synth::new(id);
-                let mut song = Song::new(id, seed, &mut syn);
+                let mut song = Song::with(id, seed, &mut syn, Opts { varied: false, ..PLAYED });
                 for piece in 0..3 {
                     let last = song.plan.last().expect("a plan");
                     assert_eq!(last.kind, OUTRO, "{} seed {seed} piece {piece}: ends on kind {}", name(id), last.kind);
+                    song.new_piece(&mut syn);
+                }
+            }
+        }
+        // written with more variety too (its form's turns among them): an
+        // intro first where the genre has one, a key for every section, and
+        // each section a part of its own
+        for id in (0..IDS).filter(|&id| canon(id) == id && (is_styled(parts(id).0) || parts(id).1.is_none())) {
+            for seed in 0..12u64 {
+                let mut syn = Synth::new(id);
+                let mut song = Song::with(id, seed, &mut syn, PLAYED);
+                for piece in 0..3 {
+                    let what = format!("{} seed {seed} piece {piece}", name(id));
+                    assert_eq!(song.plan.last().expect("a plan").kind, OUTRO, "{what}");
+                    if is_styled(song.genre) {
+                        assert!(song.plan.iter().all(|s| s.bars >= 4), "{what}");
+                        assert_eq!(song.lifts.len(), song.plan.len(), "{what}");
+                        assert_eq!(song.sy.parts.len(), song.plan.len(), "{what}");
+                        assert_eq!(song.plan[0].kind, INTRO, "{what}");
+                    }
                     song.new_piece(&mut syn);
                 }
             }
@@ -15633,7 +16263,8 @@ mod tests {
             }
         }
         let mariachi = [MARIACHI_MAJ_A, MARIACHI_MAJ_B, MARIACHI_MAJ_C, MARIACHI_MIN_A, MARIACHI_MIN_B, MARIACHI_MIN_C];
-        for (pool, bars) in mariachi.iter().map(|p| (p, 8)).chain([(&MARIACHI_FANFARE, 4), (&MARIACHI_FANFARE_MIN, 4)]) {
+        for (pool, bars) in mariachi.iter().map(|p| (p, 8)).chain([(&MARIACHI_FANFARE, 4), (&MARIACHI_FANFARE_MIN, 4)])
+        {
             for plan in pool.iter() {
                 assert_eq!(plan.split_whitespace().count(), bars, "{plan}");
                 for tok in plan.split_whitespace().flat_map(|t| t.split('+')) {
@@ -15645,6 +16276,54 @@ mod tests {
         assert_eq!(parse_harm("bVImaj7^1"), Some(Harm { root: 8, q: Q_MAJ7, inv: 1 }));
         assert_eq!(parse_harm("ii7"), Some(Harm { root: 2, q: Q_MIN7, inv: 0 }));
         assert!(parse_harm("X7").is_none() && parse_harm("I^5").is_none());
+    }
+
+    /// What the sound device's callback costs (4096 frames, 85 ms of sound, a
+    /// time), on the recorded instruments: each genre played on for two
+    /// minutes, then a tour of the genres, a switch or a skip every 6 s.
+    #[test]
+    #[ignore = "installs the recorded instruments process-wide: cargo test --release --bin fleece callback_cost -- --ignored --nocapture"]
+    fn callback_cost() {
+        samples::load_now();
+        let report = |what: &str, mut v: Vec<f64>| {
+            let mean = v.iter().sum::<f64>() / v.len() as f64;
+            v.sort_by(f64::total_cmp);
+            let max = v[v.len() - 1];
+            println!("{what:14} mean {mean:6.2} ms  p99 {:6.2}  max {max:6.2}", v[v.len() * 99 / 100]);
+            max
+        };
+        let mut buf = vec![0.0f32; 2 * 4096];
+        let mut worst = 0.0f64;
+        for g in 0..NG {
+            let mut m = Mix::new(g, 5);
+            let v = (0..1406)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    m.render(&mut buf);
+                    let ms = t0.elapsed().as_secs_f64() * 1e3;
+                    assert!(buf.iter().all(|x| x.is_finite() && x.abs() <= 0.945), "{}", GENRES[g]);
+                    ms
+                })
+                .collect();
+            worst = worst.max(report(GENRES[g], v));
+        }
+        let mut m = Mix::new(0, 9);
+        let mut v = Vec::new();
+        for k in 0..4 * NG {
+            match k % 3 {
+                0 => m.skip += 1,
+                1 => m.want = mix_id(k * 5 % NG, None),
+                _ => m.want = mix_id(k * 5 % NG, Some(k * 7 % NG)),
+            }
+            for _ in 0..70 {
+                let t0 = Instant::now();
+                m.render(&mut buf);
+                v.push(t0.elapsed().as_secs_f64() * 1e3);
+                assert!(buf.iter().all(|x| x.is_finite() && x.abs() <= 0.945), "{}", name(m.want));
+            }
+        }
+        worst = worst.max(report("switches", v));
+        println!("worst {worst:.2} ms of 85.33");
     }
 
     #[test]
@@ -15705,15 +16384,28 @@ mod tests {
                         for &(t, x) in &ev {
                             if let Ev::Hit { ch, kind, .. } = x {
                                 let at = (t as f64 - t0) / step;
-                                assert!((-0.01..bs as f64).contains(&at), "{} seed {seed}: a hit at {at} of {bs}", name(id));
                                 assert!(
-                                    ending || !(p == TAVERN && !matches!(g, TAVERN | MARIACHI | INDONESIAN | CELTIC) && ch as usize == CH_KICK && kind == 1),
+                                    (-0.01..bs as f64).contains(&at),
+                                    "{} seed {seed}: a hit at {at} of {bs}",
+                                    name(id)
+                                );
+                                assert!(
+                                    ending
+                                        || !(p == TAVERN
+                                            && !matches!(g, TAVERN | MARIACHI | INDONESIAN | CELTIC)
+                                            && ch as usize == CH_KICK
+                                            && kind == 1),
                                     "{}: the writer's frame drum",
                                     name(id)
                                 );
                                 hits += 1;
                                 one |= ch as usize == CH_KICK && at.abs() < 0.01;
-                                if ch as usize == CH_SNARE && kind == 0 && p == POLKA && g == TECHNO && (at - 4.0).abs() < 0.01 {
+                                if ch as usize == CH_SNARE
+                                    && kind == 0
+                                    && p == POLKA
+                                    && g == TECHNO
+                                    && (at - 4.0).abs() < 0.01
+                                {
                                     claps += 1;
                                 }
                             }
@@ -15726,7 +16418,11 @@ mod tests {
                         ev.clear();
                     }
                     assert!(mains > 20, "{} seed {seed}: {mains} main bars", name(id));
-                    assert!(p != POLKA || g != TECHNO || claps > mains / 2, "{} seed {seed}: {claps} claps in {mains} bars", name(id));
+                    assert!(
+                        p != POLKA || g != TECHNO || claps > mains / 2,
+                        "{} seed {seed}: {claps} claps in {mains} bars",
+                        name(id)
+                    );
                 }
             }
         }
@@ -15738,7 +16434,7 @@ mod tests {
     /// never go silent for half a second (a mix's sparse beat can rest for
     /// a tenth between hits).
     #[test]
-    #[ignore = "renders 16 minutes of audio: cargo test --bin fleece music -- --ignored"]
+    #[ignore = "renders 16 minutes of audio: cargo test --release --bin fleece music -- --ignored"]
     fn genre_switching_stress() {
         switching_stress();
     }
@@ -15794,7 +16490,7 @@ mod tests {
     /// pieces each; overflow checks on in this profile), and the first 20 s
     /// of each as sound.
     #[test]
-    #[ignore = "a sweep: cargo test --bin fleece music -- --ignored"]
+    #[ignore = "a sweep: cargo test --release --bin fleece music -- --ignored"]
     fn composer_sweep() {
         for genre in (0..IDS).filter(|&id| canon(id) == id) {
             for seed in 0..if genre < NG { 50 } else { 8u64 } {
@@ -15878,10 +16574,12 @@ mod tests {
         }
     }
 
-    /// Ska alone over a few seeds draws all three styles, each in its tempo.
+    /// Ska alone over a few seeds draws all three styles, each in its tempo
+    /// (as written: the optimiser's turn of it taken out).
     #[test]
     fn ska_plays_its_three_styles() {
         let mut seen = [0; 3];
+        let turned = tuning(SKA).map_or(1.0, |t| t[tuned::K_TEMPO] as f64);
         for seed in 0..8u64 {
             let mut e = Engine::new(SKA, seed);
             let mut ev = Vec::new();
@@ -15890,6 +16588,7 @@ mod tests {
                 ev.clear();
             }
             for &(bpm, _, _, meter) in &e.song.log {
+                let bpm = bpm / turned;
                 let (k, lo, hi) = match meter {
                     "4/4 first wave" => (0, 110.0, 130.0),
                     "4/4 2-tone" => (1, 132.0, 158.0),
@@ -15939,7 +16638,7 @@ mod device_tests {
     #[test]
     #[ignore]
     fn device_plays_to_disk() {
-        let path = format!("{}/.cache/fleece-work/music/disk.raw", std::env::var("HOME").unwrap());
+        let path = std::env::temp_dir().join(format!("fleece-disk-{}.raw", std::process::id())).display().to_string();
         // SAFETY: set before SDL starts, on the test's own thread
         unsafe {
             std::env::set_var("SDL_AUDIODRIVER", "disk");
@@ -16133,9 +16832,7 @@ mod sample_tests {
         let want = 20.0 * (0.08 * samples::CAL_DRUM).log10();
         assert!((hit - want).abs() < 0.2, "a sampled hit at {hit:.1} dBFS, not {want:.1}");
         // the synthesiser's drums against MuseScore General's Standard kit's
-        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join(".local/share/fleece/samples")
-            .join(samples::SF2);
+        let path = samples::default_dir().join(samples::SF2);
         let Ok(kit) = testdata::sf2_bank(&path, &[], &["Standard"]) else {
             eprintln!("no {}: the drums' calibration skipped", path.display());
             return;
