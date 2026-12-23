@@ -124,7 +124,7 @@ fn usage() -> ! {
     eprintln!("usage: fleece [WxH | 720p | 1080p | 2k | 4k] [--fullscreen] [--seed N] [--no-hud]");
     eprintln!("              [--es | --es-hd | --render WxH | --native | --scale F] [--quality N]");
     eprintln!("              [--load FILE.flam3]... [--fresh] [--cpu-only | --gpu-only] [--threads N]");
-    eprintln!("              [--classic] [--glow 0-3] [--trails 0-2] [--levels|--drift|--hue|--wobble on|off]");
+    eprintln!("              [--classic] [--glow 0-3] [--trails 0-2] [--levels|--drift|--hue|--wobble|--backdrop on|off]");
     eprintln!("              [--tilt 0-2] [--audio [MUSIC]] [--audio-strength 0-3] [--music GENRE] [--sound-delay MS]");
     eprintln!("              [--optimize on|off] [--supersample 1-4] [--taste on|off]");
     eprintln!("       (default: Electric Sheep's 800x592 frame, scaled to the window, at 30 fps, with v2's");
@@ -399,7 +399,7 @@ fn parse() -> Opts {
                 Some("on") => i += 1,
                 _ => {}
             },
-            "--levels" | "--drift" | "--hue" | "--wobble" => {
+            "--levels" | "--drift" | "--hue" | "--wobble" | "--backdrop" => {
                 let flag = args[i].clone();
                 let on = match args.get(i + 1).map(|s| s.as_str()) {
                     Some("off") => {
@@ -416,6 +416,7 @@ fn parse() -> Opts {
                     "--levels" => o.fx.levels = on,
                     "--drift" => o.fx.drift = on,
                     "--hue" => o.fx.hue = on,
+                    "--backdrop" => o.fx.backdrop = on,
                     _ => o.fx.wobble = on,
                 }
             }

@@ -81,6 +81,17 @@ const GLOW_THRESHOLD: f32 = 0.18;
 /// Levels of the glow's blur chain (each half the size of the last).
 const GLOW_LEVELS: usize = 6;
 const STATS_RING: usize = 3;
+/// Levels of the backdrop's blur (a 32nd of the picture's size at the last).
+const BLUR_LEVELS: usize = 5;
+
+/// One of the interface's cards on the GPU.
+struct Card {
+    tex: GLuint,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+}
 
 /// An iterate program and its uniforms.
 #[derive(Clone, Copy)]
@@ -142,9 +153,9 @@ struct Locs {
     mg_size: GLint,
     de: [GLint; 3],
     fi: [GLint; 12],
-    gl: [GLint; 6],
-    pr_rect: GLint,
-    pr_mode: GLint,
+    gl: [GLint; 7],
+    /// u_rect, u_mode, u_alpha, u_dither, u_out, u_pic
+    pr: [GLint; 6],
 }
 
 pub struct Gpu {
@@ -190,6 +201,12 @@ pub struct Gpu {
     /// the picture with glow
     glowed: GLuint,
     glow_levels: Vec<(GLuint, u32, u32)>,
+    /// the picture at eight bits a channel, for read_rgb
+    out8: GLuint,
+    /// the picture blurred wide for the window's backdrop: halves of halves
+    blur_levels: Vec<(GLuint, u32, u32)>,
+    /// dither what is shown and read back (off: rounded, as flam3 does)
+    pub dither: bool,
     /// glow strength (0: none)
     pub glow: f32,
     /// the most light the glow adds (luma, approached softly; 0: no limit)
@@ -203,8 +220,8 @@ pub struct Gpu {
     /// a frame has been finished since the last resize (until then there is nothing to show)
     pub has_frame: bool,
     knorm: GLuint,
-    hud: GLuint,
-    hud_size: (u32, u32),
+    /// the interface's cards: texture, size, and where (drawable pixels)
+    cards: Vec<Card>,
     vao: GLuint,
     queries: [[GLuint; 2]; QUERY_RING],
     query_frame: usize,
@@ -276,9 +293,8 @@ impl Gpu {
             mg_size: gl.uniform(p_merge, "u_size"),
             de: ["u_size", "u_k", "u_de"].map(|n| gl.uniform(p_de, n)),
             fi: fi_names.map(|n| gl.uniform(p_finish, n)),
-            gl: ["u_mode", "u_size", "u_texel", "u_thresh", "u_strength", "u_cap"].map(|n| gl.uniform(p_glow, n)),
-            pr_rect: gl.uniform(p_present, "u_rect"),
-            pr_mode: gl.uniform(p_present, "u_mode"),
+            gl: ["u_mode", "u_size", "u_texel", "u_thresh", "u_strength", "u_cap", "u_dither"].map(|n| gl.uniform(p_glow, n)),
+            pr: ["u_rect", "u_mode", "u_alpha", "u_dither", "u_out", "u_pic"].map(|n| gl.uniform(p_present, n)),
         };
         let mut g = Gpu {
             gl,
@@ -314,6 +330,9 @@ impl Gpu {
             out: 0,
             glowed: 0,
             glow_levels: Vec::new(),
+            out8: 0,
+            blur_levels: Vec::new(),
+            dither: false,
             glow: 0.0,
             glow_cap: 0.0,
             stats: [0; STATS_RING],
@@ -323,8 +342,7 @@ impl Gpu {
             frame_stats: None,
             has_frame: false,
             knorm: 0,
-            hud: 0,
-            hud_size: (0, 0),
+            cards: Vec::new(),
             vao: 0,
             queries: [[0; 2]; QUERY_RING],
             query_frame: 0,
@@ -534,13 +552,17 @@ impl Gpu {
             };
             self.acc = tex(GL_RGBA32F, bw, bh, GL_NEAREST);
             self.dens = tex(GL_RGBA32F, bw, bh, GL_NEAREST);
-            self.out = tex(GL_RGBA8, w, h, GL_LINEAR);
-            self.glowed = tex(GL_RGBA8, w, h, GL_LINEAR);
+            self.out = tex(GL_RGBA16F, w, h, GL_LINEAR);
+            self.glowed = tex(GL_RGBA16F, w, h, GL_LINEAR);
+            self.out8 = tex(GL_RGBA8, w, h, GL_NEAREST);
             let (mut lw, mut lh) = (w, h);
             for _ in 0..GLOW_LEVELS {
                 lw = lw.div_ceil(2).max(1);
                 lh = lh.div_ceil(2).max(1);
                 self.glow_levels.push((tex(GL_RGBA16F, lw, lh, GL_LINEAR), lw, lh));
+                if self.blur_levels.len() < BLUR_LEVELS {
+                    self.blur_levels.push((tex(GL_RGBA16F, lw, lh, GL_LINEAR), lw, lh));
+                }
             }
             let e = gl.glGetError();
             if e != 0 || self.cpu_ptr.iter().any(|p| p.is_null()) {
@@ -556,7 +578,7 @@ impl Gpu {
             }
             // new storage holds whatever the memory held (a frame blend reads
             // acc from the start, and a NaN in it would stay for good)
-            for t in [self.acc, self.dens, self.out, self.glowed] {
+            for t in [self.acc, self.dens, self.out, self.glowed, self.out8] {
                 gl.glClearTexImage(t, 0, GL_RGBA, GL_FLOAT, std::ptr::null());
             }
         }
@@ -574,10 +596,10 @@ impl Gpu {
             if self.hist != 0 {
                 gl.glDeleteBuffers(1, &self.hist);
                 gl.glDeleteBuffers(2, self.cpu.as_ptr());
-                for t in [self.acc, self.dens, self.out, self.glowed] {
+                for t in [self.acc, self.dens, self.out, self.glowed, self.out8] {
                     gl.glDeleteTextures(1, &t);
                 }
-                for (t, ..) in &self.glow_levels {
+                for (t, ..) in self.glow_levels.iter().chain(&self.blur_levels) {
                     gl.glDeleteTextures(1, t);
                 }
                 for f in self.fence.iter_mut() {
@@ -589,8 +611,9 @@ impl Gpu {
             }
         }
         self.glow_levels.clear();
-        (self.hist, self.cpu, self.cpu_ptr, self.acc, self.dens, self.out, self.glowed) =
-            (0, [0; 2], [std::ptr::null_mut(); 2], 0, 0, 0, 0);
+        self.blur_levels.clear();
+        (self.hist, self.cpu, self.cpu_ptr, self.acc, self.dens, self.out, self.glowed, self.out8) =
+            (0, [0; 2], [std::ptr::null_mut(); 2], 0, 0, 0, 0, 0);
         (self.w, self.h, self.bw, self.bh) = (0, 0, 0, 0);
     }
 
@@ -742,7 +765,7 @@ impl Gpu {
             gl.glProgramUniform1f(p, l[9], t.gamma_threshold);
             gl.glProgramUniform1f(p, l[10], t.exposure);
             gl.glBindTextureUnit(0, self.dens);
-            gl.glBindImageTexture(1, self.out, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA8);
+            gl.glBindImageTexture(1, self.out, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA16F);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, self.stats[si]);
             gl.glDispatchCompute(self.w.div_ceil(16), self.h.div_ceil(16), 1);
             gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
@@ -813,7 +836,7 @@ impl Gpu {
             gl.glProgramUniform2i(p, l[1], self.w as i32, self.h as i32);
             gl.glBindTextureUnit(0, self.glow_levels[0].0);
             gl.glBindTextureUnit(1, self.out);
-            gl.glBindImageTexture(1, self.glowed, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA8);
+            gl.glBindImageTexture(1, self.glowed, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA16F);
             gl.glDispatchCompute(self.w.div_ceil(16), self.h.div_ceil(16), 1);
             gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
         }
@@ -824,52 +847,99 @@ impl Gpu {
         if self.glow > 0.0 { self.glowed } else { self.out }
     }
 
-    /// The text overlay, RGBA8, drawn at the top left.
-    pub fn set_hud(&mut self, w: u32, h: u32, rgba: &[u8]) {
+    /// Card `i` of the interface: premultiplied RGBA8, its top left at (`x`,
+    /// `y`) of the drawable.
+    pub fn set_card(&mut self, i: usize, x: i32, y: i32, w: u32, h: u32, rgba: &[u8]) {
+        while self.cards.len() <= i {
+            self.cards.push(Card { tex: 0, x: 0, y: 0, w: 0, h: 0 });
+        }
         let gl = &self.gl;
+        let c = &mut self.cards[i];
         unsafe {
-            if self.hud_size != (w, h) {
-                if self.hud != 0 {
-                    gl.glDeleteTextures(1, &self.hud);
+            if (c.w, c.h) != (w, h) {
+                if c.tex != 0 {
+                    gl.glDeleteTextures(1, &c.tex);
                 }
-                gl.glCreateTextures(GL_TEXTURE_2D, 1, &mut self.hud);
-                gl.glTextureStorage2D(self.hud, 1, GL_RGBA8, w as i32, h as i32);
-                gl.glTextureParameteri(self.hud, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                gl.glTextureParameteri(self.hud, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-                self.hud_size = (w, h);
+                gl.glCreateTextures(GL_TEXTURE_2D, 1, &mut c.tex);
+                gl.glTextureStorage2D(c.tex, 1, GL_RGBA8, w as i32, h as i32);
+                gl.glTextureParameteri(c.tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                gl.glTextureParameteri(c.tex, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             }
-            gl.glTextureSubImage2D(self.hud, 0, 0, 0, w as i32, h as i32, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_ptr() as _);
+            gl.glTextureSubImage2D(c.tex, 0, 0, 0, w as i32, h as i32, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_ptr() as _);
+        }
+        (c.x, c.y, c.w, c.h) = (x, y, w, h);
+    }
+
+    /// Blurs the picture for the backdrop: down the chain, and back up to a quarter.
+    fn run_blur(&self) {
+        let gl = &self.gl;
+        let (p, l) = (self.p_glow, &self.loc.gl);
+        unsafe {
+            gl.glUseProgram(p);
+            let pass = |mode: i32, (src, sw, sh): (GLuint, u32, u32), (t, w, h): (GLuint, u32, u32)| {
+                gl.glProgramUniform1i(p, l[0], mode);
+                gl.glProgramUniform2i(p, l[1], w as i32, h as i32);
+                gl.glProgramUniform2f(p, l[2], 1.0 / sw as f32, 1.0 / sh as f32);
+                gl.glBindTextureUnit(0, src);
+                gl.glBindImageTexture(0, t, 0, 0, 0, GL_READ_WRITE, GL_RGBA16F);
+                gl.glDispatchCompute(w.div_ceil(16), h.div_ceil(16), 1);
+                gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            };
+            let mut from = (self.shown(), self.w, self.h);
+            for &to in &self.blur_levels {
+                pass(1, from, to);
+                from = to;
+            }
+            for i in (1..self.blur_levels.len() - 1).rev() {
+                pass(4, self.blur_levels[i + 1], self.blur_levels[i]);
+            }
         }
     }
 
     /// Draws the frame into `rect` (x, y, w, h in clip space) of the drawable
-    /// (`dw` x `dh`, black around it), and the HUD at `hud_scale` if there is one.
-    pub fn present(&mut self, dw: u32, dh: u32, rect: [f32; 4], hud_scale: Option<u32>) {
+    /// (`dw` x `dh`), what is left beside it black or (`backdrop`) the picture
+    /// carried on out of focus, and the interface's `cards` (each a card's
+    /// index and how far it has faded in).
+    pub fn present(&mut self, dw: u32, dh: u32, rect: [f32; 4], backdrop: bool, cards: &[(usize, f32)]) {
+        let beside = rect[2] < 1.999 || rect[3] < 1.999;
+        if backdrop && beside {
+            self.run_blur();
+        }
         let gl = &self.gl;
+        let (p, l) = (self.p_present, &self.loc.pr);
         unsafe {
             gl.glViewport(0, 0, dw as i32, dh as i32);
             gl.glClearColor(0.0, 0.0, 0.0, 1.0);
             gl.glClear(GL_COLOR_BUFFER_BIT);
-            gl.glUseProgram(self.p_present);
+            gl.glUseProgram(p);
             gl.glBindVertexArray(self.vao);
+            gl.glProgramUniform1f(p, l[3], self.dither as i32 as f32);
             gl.glBindTextureUnit(0, self.shown());
-            gl.glProgramUniform1i(self.p_present, self.loc.pr_mode, 0);
-            gl.glProgramUniform4f(self.p_present, self.loc.pr_rect, rect[0], rect[1], rect[2], rect[3]);
-            gl.glDrawArrays(GL_TRIANGLES, 0, 6);
-            if let (Some(s), true) = (hud_scale, self.hud != 0) {
-                let (w, h) = self.hud_size;
-                let sx = 2.0 * (w * s) as f32 / dw as f32;
-                let sy = 2.0 * (h * s) as f32 / dh as f32;
-                let m = 2.0 * 12.0 / dw as f32;
-                let my = 2.0 * 12.0 / dh as f32;
-                gl.glEnable(GL_BLEND);
-                gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                gl.glBindTextureUnit(0, self.hud);
-                gl.glProgramUniform1i(self.p_present, self.loc.pr_mode, 1);
-                gl.glProgramUniform4f(self.p_present, self.loc.pr_rect, -1.0 + m, 1.0 - my - sy, sx, sy);
+            if backdrop && beside {
+                gl.glBindTextureUnit(1, self.blur_levels[1].0);
+                gl.glProgramUniform1i(p, l[1], 2);
+                gl.glProgramUniform4f(p, l[0], -1.0, -1.0, 2.0, 2.0);
+                let (w, h) = (rect[2] / 2.0, rect[3] / 2.0);
+                gl.glProgramUniform4f(p, l[5], (1.0 - w) / 2.0, (1.0 - h) / 2.0, w, h);
                 gl.glDrawArrays(GL_TRIANGLES, 0, 6);
-                gl.glDisable(GL_BLEND);
             }
+            gl.glProgramUniform1i(p, l[1], 0);
+            gl.glProgramUniform2f(p, l[4], rect[2] / 2.0 * dw as f32, rect[3] / 2.0 * dh as f32);
+            gl.glProgramUniform4f(p, l[0], rect[0], rect[1], rect[2], rect[3]);
+            gl.glDrawArrays(GL_TRIANGLES, 0, 6);
+            gl.glEnable(GL_BLEND);
+            gl.glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            gl.glProgramUniform1i(p, l[1], 1);
+            for &(i, alpha) in cards {
+                let Some(c) = self.cards.get(i).filter(|c| c.tex != 0 && alpha > 0.0) else { continue };
+                gl.glBindTextureUnit(0, c.tex);
+                gl.glProgramUniform1f(p, l[2], alpha.min(1.0));
+                let (sx, sy) = (2.0 / dw as f32, 2.0 / dh as f32);
+                let (w, h) = (c.w as f32 * sx, c.h as f32 * sy);
+                gl.glProgramUniform4f(p, l[0], -1.0 + c.x as f32 * sx, 1.0 - c.y as f32 * sy - h, w, h);
+                gl.glDrawArrays(GL_TRIANGLES, 0, 6);
+            }
+            gl.glDisable(GL_BLEND);
         }
     }
 
@@ -878,7 +948,16 @@ impl Gpu {
         let (w, h) = (self.w as usize, self.h as usize);
         let mut rgba = vec![0u8; w * h * 4];
         unsafe {
-            self.gl.glGetTextureImage(self.shown(), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.len() as i32, rgba.as_mut_ptr() as _)
+            let (gl, p, l) = (&self.gl, self.p_glow, &self.loc.gl);
+            gl.glUseProgram(p);
+            gl.glProgramUniform1i(p, l[0], 5);
+            gl.glProgramUniform2i(p, l[1], self.w as i32, self.h as i32);
+            gl.glProgramUniform1f(p, l[6], self.dither as i32 as f32);
+            gl.glBindTextureUnit(0, self.shown());
+            gl.glBindImageTexture(2, self.out8, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA8);
+            gl.glDispatchCompute(self.w.div_ceil(16), self.h.div_ceil(16), 1);
+            gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            gl.glGetTextureImage(self.out8, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.len() as i32, rgba.as_mut_ptr() as _)
         };
         let mut rgb = Vec::with_capacity(w * h * 3);
         for row in 0..h {

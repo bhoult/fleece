@@ -31,6 +31,7 @@ pub const SDL_BUTTON_LEFT: u8 = 1;
 pub const SDL_WINDOWEVENT_SIZE_CHANGED: u8 = 6;
 
 pub const K_ESCAPE: i32 = 27;
+pub const K_TAB: i32 = 9;
 pub const K_RIGHT: i32 = 0x4000_004F;
 pub const K_LEFT: i32 = 0x4000_0050;
 pub const K_DOWN: i32 = 0x4000_0051;

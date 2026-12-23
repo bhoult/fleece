@@ -1,263 +1,431 @@
-//! The on-screen text: FRAKTAL256's 5x7 bitmap font drawn into a small RGBA
-//! overlay over a dimmed panel (the GPU blends it over the frame), and rows
-//! of buttons the mouse can press (each does what its key does).
+//! The interface: small translucent cards (what plays, how it runs, the
+//! controls, a note), each a premultiplied RGBA8 bitmap the GPU lays over the
+//! picture. The text is Lato (SIL OFL 1.1), baked by tools/ui_font.py at the
+//! sizes it is drawn at; the boxes and icons are drawn here, antialiased.
 
-/// Glyphs for 0-9, A-Z, then the symbols of `SYMBOLS`; bit 4 is the leftmost
-/// column.
-static FONT: [[u8; 7]; 49] = [
-    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-    [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
-    [0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110],
-    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-    [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-    [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-    [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
-    [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-    [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-    [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-    [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
-    [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-    [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-    [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
-    [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-    [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-    [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
-    [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-    [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-    [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-    [0b10001, 0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001],
-    [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-    [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-    [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-    [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-    [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-    [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-    [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-    [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-    [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010],
-    [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-    [0b10001, 0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100],
-    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-    [0, 0, 0, 0, 0, 0, 0],
-    [0, 0, 0, 0b11111, 0, 0, 0],
-    [0, 0, 0, 0, 0, 0b01100, 0b01100],
-    [0, 0b01100, 0b01100, 0, 0b01100, 0b01100, 0],
-    [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
-    [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
-    [0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0],
-    [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
-    [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
-    [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
-    [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
-    [0, 0, 0, 0, 0b01100, 0b00100, 0b01000],
-    [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
-];
+use std::sync::OnceLock;
 
-const SYMBOLS: &[u8] = b" -.:/!+()[],%";
+type Rgba = [f32; 4];
+const fn rgb(r: u8, g: u8, b: u8, a: f32) -> Rgba {
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a]
+}
+const PANEL: Rgba = rgb(13, 15, 22, 0.74);
+const EDGE: Rgba = rgb(255, 255, 255, 0.10);
+pub const BRIGHT: Rgba = rgb(244, 246, 252, 1.0);
+pub const SOFT: Rgba = rgb(186, 193, 208, 1.0);
+pub const FAINT: Rgba = rgb(138, 146, 164, 1.0);
+pub const RED: Rgba = rgb(255, 92, 84, 1.0);
+const LIT: Rgba = rgb(255, 205, 130, 1.0);
 
-fn glyph(c: u8) -> Option<usize> {
-    let c = c.to_ascii_uppercase();
-    Some(match c {
-        b'0'..=b'9' => (c - b'0') as usize,
-        b'A'..=b'Z' => (c - b'A') as usize + 10,
-        _ => SYMBOLS.iter().position(|&s| s == c)? + 36,
+// ---- the font ----
+
+struct Face {
+    px: u32,
+    bold: bool,
+    /// advance (1/64 px), left, top above the baseline, width, height, offset
+    glyphs: [(u16, i8, i8, u8, u8, u32); 96],
+}
+
+struct Font {
+    faces: Vec<Face>,
+    bits: &'static [u8],
+}
+
+fn font() -> &'static Font {
+    static FONT: OnceLock<Font> = OnceLock::new();
+    FONT.get_or_init(|| {
+        let d: &'static [u8] = include_bytes!("../assets/ui-font.bin");
+        let n = d[0] as usize;
+        let faces = (0..n)
+            .map(|f| {
+                let o = 1 + f * (2 + 96 * 10);
+                let glyphs = std::array::from_fn(|i| {
+                    let g = &d[o + 2 + i * 10..][..10];
+                    let at = u32::from_le_bytes([g[6], g[7], g[8], g[9]]);
+                    (u16::from_le_bytes([g[0], g[1]]), g[2] as i8, g[3] as i8, g[4], g[5], at)
+                });
+                Face { px: d[o] as u32, bold: d[o + 1] != 0, glyphs }
+            })
+            .collect();
+        Font { faces, bits: &d[1 + n * (2 + 96 * 10)..] }
     })
 }
 
-pub const LINE: u32 = 10;
-const ADVANCE: u32 = 6;
+/// A size and weight of the font.
+#[derive(Clone, Copy)]
+pub struct Type(&'static Face);
 
-/// A button row's height: the box (two pixels around the glyphs) and a gap.
-const BUTTON_LINE: u32 = 14;
+impl Type {
+    /// The baked size nearest to `px`.
+    pub fn new(px: f32, bold: bool) -> Type {
+        let near = |f: &&Face| ((f.px as f32 - px).abs() * 100.0) as u32;
+        Type(font().faces.iter().filter(|f| f.bold == bold).min_by_key(near).unwrap())
+    }
 
-/// An RGBA overlay with lines of text on a translucent dark panel.
-pub struct Hud {
+    /// The characters of `s` as glyphs (a middle dot is the 96th; what the
+    /// font lacks shows as a question mark).
+    fn glyphs(s: &str) -> impl Iterator<Item = usize> + '_ {
+        s.chars().map(|c| match c {
+            ' '..='~' => c as usize - 32,
+            '\u{b7}' => 95,
+            _ => '?' as usize - 32,
+        })
+    }
+
+    pub fn width(&self, s: &str) -> f32 {
+        Type::glyphs(s).map(|g| self.0.glyphs[g].0 as f32 / 64.0).sum()
+    }
+
+    /// `s` cut to `max` pixels, with dots where it was.
+    fn cut(&self, s: &str, max: f32) -> String {
+        if self.width(s) <= max {
+            return s.into();
+        }
+        let mut t: String = s.into();
+        while !t.is_empty() && self.width(&t) + self.width("...") > max {
+            t.pop();
+        }
+        t.trim_end().to_string() + "..."
+    }
+}
+
+// ---- drawing ----
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Icon {
+    Previous,
+    Next,
+    Play,
+    Pause,
+    Record,
+}
+
+/// A card's bitmap, premultiplied.
+pub struct Card {
     pub w: u32,
     pub h: u32,
     pub px: Vec<u8>,
-    /// where the buttons are (overlay pixels)
+    /// the buttons on it (its own pixels)
     pub buttons: Vec<Button>,
 }
 
-/// A piece of a panel row: text, or a button doing what the key `action` does.
-pub struct Item {
-    pub text: String,
-    /// a button's key, shown dimmer before its text
-    pub hint: &'static str,
-    pub action: Option<char>,
-    pub style: Style,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Style {
-    Plain,
-    Dim,
-    Red,
-    /// a button whose setting is on (lit) or off
-    On,
-    Off,
-}
-
-impl Item {
-    pub fn text(text: impl Into<String>, style: Style) -> Item {
-        Item { text: text.into(), hint: "", action: None, style }
-    }
-    pub fn button(hint: &'static str, text: impl Into<String>, action: char, on: bool) -> Item {
-        Item { text: text.into(), hint, action: Some(action), style: if on { Style::On } else { Style::Off } }
-    }
-}
-
-/// A button's box on the overlay, and its key.
-#[derive(Clone, Copy, Debug)]
+/// A button's box, and the key it stands for.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Button {
-    pub x0: u32,
-    pub y0: u32,
-    pub x1: u32,
-    pub y1: u32,
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
     pub action: char,
 }
 
-impl Hud {
-    /// A panel just big enough for `lines`.
-    pub fn new(lines: &[String]) -> Hud {
-        let cols = lines.iter().map(|l| l.len()).max().unwrap_or(1) as u32;
-        let w = cols * ADVANCE + 8;
-        let h = lines.len() as u32 * LINE + 6;
-        let mut hud = Hud { w, h, px: vec![0; (w * h * 4) as usize], buttons: Vec::new() };
-        for p in hud.px.chunks_exact_mut(4) {
-            p.copy_from_slice(&[0, 0, 0, 150]);
-        }
-        for (i, l) in lines.iter().enumerate() {
-            // ~ dims a line, * makes it red
-            let (text, rgb) = match l.chars().next() {
-                Some('~') => (&l[1..], [150, 160, 175]),
-                Some('*') => (&l[1..], [255, 80, 70]),
-                _ => (&l[..], [235, 238, 245]),
-            };
-            hud.text(4, 4 + i as u32 * LINE, text, rgb);
-        }
-        hud
+impl Card {
+    fn new(w: f32, h: f32) -> Card {
+        let (w, h) = (w.ceil().max(1.0) as u32, h.ceil().max(1.0) as u32);
+        Card { w, h, px: vec![0; (w * h * 4) as usize], buttons: Vec::new() }
     }
 
-    /// A panel of rows (each wrapped at `max_w` pixels, a text item standing
-    /// alone wrapped by words), the button under `hover` lit.
-    pub fn panel(rows: &[Vec<Item>], max_w: u32, hover: Option<(u32, u32)>) -> Hud {
-        // where every item goes: (row's top, x, item), rows of buttons taller
-        let width = |it: &Item| {
-            let chars = it.hint.len() + (!it.hint.is_empty()) as usize + it.text.len();
-            chars as u32 * ADVANCE - 1 + if it.action.is_some() { 6 } else { 0 }
+    /// `c` over the pixel, `cover` of it.
+    fn blend(&mut self, x: i32, y: i32, c: Rgba, cover: f32) {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || cover <= 0.0 {
+            return;
+        }
+        let o = ((y as u32 * self.w + x as u32) * 4) as usize;
+        let a = c[3] * cover.min(1.0);
+        for (k, p) in self.px[o..o + 4].iter_mut().enumerate() {
+            let s = if k < 3 { c[k] * a } else { a };
+            *p = (s * 255.0 + *p as f32 * (1.0 - a)).round().min(255.0) as u8;
+        }
+    }
+
+    /// A rounded box, filled, then its hairline edge.
+    fn rounded(&mut self, [x, y, w, h]: [f32; 4], r: f32, fill: Rgba, edge: Rgba, line: f32) {
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        for py in y.floor() as i32..(y + h).ceil() as i32 {
+            for px in x.floor() as i32..(x + w).ceil() as i32 {
+                // the distance outside the box's outline
+                let qx = (px as f32 + 0.5 - cx).abs() - (w / 2.0 - r);
+                let qy = (py as f32 + 0.5 - cy).abs() - (h / 2.0 - r);
+                let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                let inside = (0.5 - d).clamp(0.0, 1.0);
+                self.blend(px, py, fill, inside);
+                if edge[3] > 0.0 {
+                    self.blend(px, py, edge, inside * (d + line + 0.5).clamp(0.0, 1.0));
+                }
+            }
+        }
+    }
+
+    /// `s` from `x` on the baseline `y`; where it ends.
+    fn text(&mut self, x: f32, y: f32, t: Type, s: &str, c: Rgba) -> f32 {
+        let bits = font().bits;
+        let mut at = x;
+        for g in Type::glyphs(s) {
+            let (adv, left, top, w, h, o) = t.0.glyphs[g];
+            let (gx, gy) = (at.round() as i32 + left as i32, y.round() as i32 - top as i32);
+            for row in 0..h as i32 {
+                for col in 0..w as i32 {
+                    let v = bits[o as usize + (row * w as i32 + col) as usize];
+                    self.blend(gx + col, gy + row, c, v as f32 / 255.0);
+                }
+            }
+            at += adv as f32 / 64.0;
+        }
+        at
+    }
+
+    /// An icon centred on (`cx`, `cy`), about `s` across.
+    fn icon(&mut self, i: Icon, cx: f32, cy: f32, s: f32, c: Rgba) {
+        // inside, in units of half the size
+        let tri = |x: f32, y: f32| (-0.75..=0.9).contains(&x) && y.abs() <= (0.9 - x) * 0.58;
+        let hit = |x: f32, y: f32| match i {
+            Icon::Play => tri(x, y),
+            Icon::Pause => (0.2..=0.7).contains(&x.abs()) && y.abs() <= 0.85,
+            Icon::Record => x * x + y * y <= 0.72,
+            Icon::Next | Icon::Previous => {
+                let x = if i == Icon::Next { x } else { -x };
+                tri(x + 0.15, y) || ((0.65..=0.95).contains(&x) && y.abs() <= 0.9)
+            }
         };
-        let mut placed: Vec<(u32, u32, &Item)> = Vec::new();
-        let (mut y, mut wmax) = (4u32, 0u32);
-        for row in rows {
-            let tall = row.iter().any(|it| it.action.is_some());
-            let line = if tall { BUTTON_LINE } else { LINE };
-            let mut x = 4u32;
-            for it in row {
-                let w = width(it);
-                if x > 4 && x + w > max_w {
-                    y += line;
-                    x = 4;
-                }
-                placed.push((y, x, it));
-                x += w + ADVANCE + if tall { 2 } else { 0 };
-                wmax = wmax.max(x);
+        let r = (s / 2.0).ceil() as i32 + 1;
+        for py in cy as i32 - r..=cy as i32 + r {
+            for px in cx as i32 - r..=cx as i32 + r {
+                let n = (0..16)
+                    .filter(|k| {
+                        let x = px as f32 + (k % 4) as f32 / 4.0 + 0.125 - cx;
+                        let y = py as f32 + (k / 4) as f32 / 4.0 + 0.125 - cy;
+                        hit(x * 2.0 / s, y * 2.0 / s)
+                    })
+                    .count();
+                self.blend(px, py, c, n as f32 / 16.0);
             }
-            y += line;
         }
-        let (w, h) = (wmax.max(16) + 2, y + 2);
-        let mut hud = Hud { w, h, px: vec![0; (w * h * 4) as usize], buttons: Vec::new() };
-        for p in hud.px.chunks_exact_mut(4) {
-            p.copy_from_slice(&[0, 0, 0, 150]);
-        }
-        for (y, x, it) in placed {
-            let rgb = |s: Style| match s {
-                Style::Plain => [235, 238, 245],
-                Style::Dim => [150, 160, 175],
-                Style::Red => [255, 80, 70],
-                Style::On => [255, 255, 255],
-                Style::Off => [170, 178, 192],
-            };
-            let Some(action) = it.action else {
-                hud.text(x, y, &it.text, rgb(it.style));
-                continue;
-            };
-            let b = Button { x0: x, y0: y, x1: x + width(it), y1: y + 11, action };
-            let lit = hover.is_some_and(|(hx, hy)| hx >= b.x0 && hx < b.x1 && hy >= b.y0 && hy < b.y1);
-            let fill: [u8; 4] = match (it.style == Style::On, lit) {
-                (true, false) => [40, 92, 190, 220],
-                (true, true) => [70, 130, 235, 235],
-                (false, false) => [58, 62, 72, 205],
-                (false, true) => [100, 106, 120, 225],
-            };
-            for py in b.y0..b.y1 {
-                for px in b.x0..b.x1 {
-                    let o = ((py * w + px) * 4) as usize;
-                    hud.px[o..o + 4].copy_from_slice(&fill);
-                }
-            }
-            let mut tx = x + 3;
-            if !it.hint.is_empty() {
-                let hint = if it.style == Style::On { [195, 215, 250] } else { [125, 135, 150] };
-                hud.text(tx, y + 2, it.hint, hint);
-                tx += (it.hint.len() as u32 + 1) * ADVANCE;
-            }
-            hud.text(tx, y + 2, &it.text, rgb(it.style));
-            hud.buttons.push(b);
-        }
-        hud
     }
+}
 
-    /// The key of the button at overlay pixel (`x`, `y`).
-    pub fn hit(buttons: &[Button], x: u32, y: u32) -> Option<char> {
-        buttons.iter().find(|b| x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1).map(|b| b.action)
-    }
+// ---- cards of text ----
 
-    fn text(&mut self, x: u32, y: u32, s: &str, rgb: [u8; 3]) {
-        for (i, c) in s.bytes().enumerate() {
-            let Some(g) = glyph(c) else { continue };
-            for (row, bits) in FONT[g].iter().enumerate() {
-                for col in 0..5 {
-                    if bits & (0x10 >> col) != 0 {
-                        let (px, py) = (x + i as u32 * ADVANCE + col, y + row as u32);
-                        if px < self.w && py < self.h {
-                            let o = ((py * self.w + px) * 4) as usize;
-                            self.px[o..o + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-                        }
-                    }
-                }
+/// A line of a card: pieces of text one after another.
+pub struct Line {
+    pub size: f32,
+    pub bold: bool,
+    pub parts: Vec<(String, Rgba)>,
+}
+
+impl Line {
+    pub fn new(size: f32, bold: bool, text: impl Into<String>, c: Rgba) -> Line {
+        Line { size, bold, parts: vec![(text.into(), c)] }
+    }
+    pub fn and(mut self, text: impl Into<String>, c: Rgba) -> Line {
+        self.parts.push((text.into(), c));
+        self
+    }
+}
+
+/// A card of lines at scale `u`, no wider than `max_w`; `icon` before the
+/// first line (the red dot of a recording).
+pub fn text_card(lines: &[Line], u: f32, max_w: f32, icon: Option<Icon>) -> Card {
+    let (px, py) = (14.0 * u, 10.0 * u);
+    let lead = if icon.is_some() { 17.0 * u } else { 0.0 };
+    let room = (max_w - 2.0 * px - lead).max(40.0);
+    let types: Vec<Type> = lines.iter().map(|l| Type::new(l.size * u, l.bold)).collect();
+    let mut w = 0.0f32;
+    let mut h = 2.0 * py;
+    for (l, t) in lines.iter().zip(&types) {
+        w = w.max(l.parts.iter().map(|p| t.width(&p.0)).sum::<f32>().min(room));
+        h += t.0.px as f32 * 1.4;
+    }
+    let mut c = Card::new(w + 2.0 * px + lead + 1.0, h);
+    let (cw, ch) = (c.w as f32, c.h as f32);
+    c.rounded([0.0, 0.0, cw, ch], (11.0 * u).min(ch / 2.0), PANEL, EDGE, u.max(1.0));
+    let mut y = py;
+    for (i, (l, t)) in lines.iter().zip(&types).enumerate() {
+        let s = t.0.px as f32;
+        let mut x = px + lead;
+        if let (0, Some(k)) = (i, icon) {
+            c.icon(k, px + 5.0 * u, y + s * 0.72, 12.0 * u, RED);
+        }
+        for (text, col) in &l.parts {
+            let left = px + lead + room - x;
+            if left > 0.0 {
+                x = c.text(x, y + s * 1.06, *t, &t.cut(text, left + 1.0), *col);
             }
         }
+        y += s * 1.4;
     }
+    c
+}
+
+// ---- the controls ----
+
+/// A control: a button doing what the key `action` does.
+pub struct Item {
+    pub icon: Option<Icon>,
+    pub label: String,
+    /// what it is set to, after its label
+    pub value: String,
+    pub action: char,
+    pub on: bool,
+}
+
+impl Item {
+    pub fn new(label: impl Into<String>, action: char, on: bool) -> Item {
+        Item { icon: None, label: label.into(), value: String::new(), action, on }
+    }
+    pub fn value(mut self, v: impl Into<String>) -> Item {
+        self.value = v.into();
+        self
+    }
+    pub fn icon(mut self, i: Icon) -> Item {
+        self.icon = Some(i);
+        self
+    }
+    /// Its label and setting as a note says them.
+    pub fn say(&self) -> String {
+        if self.value.is_empty() { self.label.clone() } else { format!("{}: {}", self.label, self.value) }
+    }
+}
+
+/// The key a control stands for, as its tooltip names it.
+pub fn key_name(action: char) -> String {
+    match action {
+        '<' => "Left".into(),
+        '>' => "Right or Space".into(),
+        '^' => "Up".into(),
+        '_' => "Down".into(),
+        'q' => "Esc".into(),
+        '\t' => "Tab".into(),
+        c => c.to_ascii_uppercase().to_string(),
+    }
+}
+
+/// The controls: rows of buttons, each row named at its left, wrapped at
+/// `max_w`; the one `hover` stands for lit. The key each one answers to is
+/// the small letter after its label.
+pub fn controls(rows: &[(&str, Vec<Item>)], u: f32, max_w: f32, hover: Option<char>) -> Card {
+    let (t, key, name) = (Type::new(13.0 * u, false), Type::new(10.5 * u, true), Type::new(11.0 * u, true));
+    let (pad, gap, bh) = ((14.0 * u).round(), (6.0 * u).round(), (27.0 * u).round());
+    let inner = 10.0 * u;
+    let left = pad + rows.iter().map(|r| name.width(r.0)).fold(0.0, f32::max).ceil() + (14.0 * u).round();
+    let hint = |it: &Item| match it.action {
+        '<' | '>' | '^' | '_' => String::new(),
+        c => key_name(c),
+    };
+    let width = |it: &Item| {
+        let mut w = 2.0 * inner + t.width(&it.label);
+        if it.icon.is_some() {
+            w += if it.label.is_empty() { 14.0 * u } else { 18.0 * u };
+        }
+        if !it.value.is_empty() {
+            w += 5.0 * u + t.width(&it.value);
+        }
+        let k = hint(it);
+        if !k.is_empty() {
+            w += 7.0 * u + key.width(&k);
+        }
+        w.ceil()
+    };
+    // where each goes, then a card just large enough
+    let mut placed = Vec::new();
+    let (mut y, mut wide) = (pad, 0.0f32);
+    for (_, row) in rows {
+        let mut x = left;
+        for it in row {
+            let w = width(it);
+            if x > left && x + w + pad > max_w {
+                x = left;
+                y += bh + gap;
+            }
+            placed.push((x, y, w, it));
+            x += w + gap;
+            wide = wide.max(x - gap);
+        }
+        y += bh + gap;
+    }
+    let mut c = Card::new(wide + pad, y - gap + pad);
+    let (cw, ch) = (c.w as f32, c.h as f32);
+    c.rounded([0.0, 0.0, cw, ch], 14.0 * u, PANEL, EDGE, u.max(1.0));
+    let mid = |y: f32, t: Type| y + bh / 2.0 + t.0.px as f32 * 0.36;
+    let mut at = 0;
+    for (label, row) in rows {
+        if let Some(p) = placed.get(at) {
+            c.text(pad, mid(p.1, name), name, label, FAINT);
+        }
+        at += row.len();
+    }
+    for (x, y, w, it) in placed {
+        let over = hover == Some(it.action);
+        let (fill, edge) = match (it.on, over) {
+            (true, false) => (rgb(255, 178, 84, 0.20), rgb(255, 190, 110, 0.42)),
+            (true, true) => (rgb(255, 178, 84, 0.34), rgb(255, 200, 130, 0.75)),
+            (false, false) => (rgb(255, 255, 255, 0.055), rgb(255, 255, 255, 0.05)),
+            (false, true) => (rgb(255, 255, 255, 0.17), rgb(255, 255, 255, 0.30)),
+        };
+        c.rounded([x, y, w, bh], 8.0 * u, fill, edge, u.max(1.0));
+        let ink = if it.on || over { BRIGHT } else { SOFT };
+        let base = mid(y, t);
+        let mut tx = x + inner;
+        if let Some(i) = it.icon {
+            c.icon(i, tx + 7.0 * u, y + bh / 2.0, 13.0 * u, if i == Icon::Record { RED } else { ink });
+            tx += if it.label.is_empty() { 14.0 * u } else { 18.0 * u };
+        }
+        tx = c.text(tx, base, t, &it.label, ink);
+        if !it.value.is_empty() {
+            tx = c.text(tx + 5.0 * u, base, t, &it.value, if it.on { LIT } else { FAINT });
+        }
+        let k = hint(it);
+        if !k.is_empty() {
+            c.text(tx + 7.0 * u, base, key, &k, FAINT);
+        }
+        c.buttons.push(Button { x0: x as i32, y0: y as i32, x1: (x + w) as i32, y1: (y + bh) as i32, action: it.action });
+    }
+    c
+}
+
+/// The key of the button at (`x`, `y`).
+pub fn hit(buttons: &[Button], x: f64, y: f64) -> Option<char> {
+    let (x, y) = (x.floor() as i32, y.floor() as i32);
+    buttons.iter().find(|b| x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1).map(|b| b.action)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn rows() -> Vec<(&'static str, Vec<Item>)> {
+        vec![
+            ("Show", vec![Item::new("", '<', false).icon(Icon::Previous), Item::new("Pause", 'p', false).icon(Icon::Pause)]),
+            ("Look", vec![Item::new("Glow", 'o', true).value("soft"), Item::new("Drift", 'd', false)]),
+        ]
+    }
+
     #[test]
     fn buttons_hit_where_drawn() {
-        let rows = vec![
-            vec![Item::text("SHEEP 1", Style::Plain)],
-            vec![Item::button("O", "GLOW SOFT", 'o', true), Item::button("D", "DRIFT", 'd', false), Item::text("SPEED 1X", Style::Dim)],
-            vec![Item::button("ESC", "QUIT", 'q', false)],
-        ];
-        let hud = Hud::panel(&rows, 1000, None);
-        assert_eq!(hud.buttons.len(), 3);
-        for b in &hud.buttons {
-            assert_eq!(Hud::hit(&hud.buttons, (b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2), Some(b.action));
-            assert!(b.x1 <= hud.w && b.y1 <= hud.h);
+        for u in [0.9, 1.0, 1.5, 2.0] {
+            let c = controls(&rows(), u, 4000.0, None);
+            assert_eq!(c.buttons.len(), 4);
+            for b in &c.buttons {
+                assert_eq!(hit(&c.buttons, (b.x0 + b.x1) as f64 / 2.0, (b.y0 + b.y1) as f64 / 2.0), Some(b.action));
+                assert!(b.x0 >= 0 && b.y0 >= 0 && b.x1 <= c.w as i32 && b.y1 <= c.h as i32);
+            }
+            // the gaps and outside hit nothing
+            assert_eq!(hit(&c.buttons, c.buttons[0].x1 as f64 + 2.0, c.buttons[0].y0 as f64 + 4.0), None);
+            assert_eq!(hit(&c.buttons, -3.0, 5.0), None);
         }
-        // the text line, the gaps and outside hit nothing
-        assert_eq!(Hud::hit(&hud.buttons, 6, 5), None);
-        assert_eq!(Hud::hit(&hud.buttons, hud.buttons[0].x1 + 2, hud.buttons[0].y0 + 4), None);
-        assert_eq!(Hud::hit(&hud.buttons, hud.w + 5, 5), None);
-        // a narrow panel wraps the row: the second button goes below the first
-        let narrow = Hud::panel(&rows, 90, None);
-        assert!(narrow.buttons[1].y0 > narrow.buttons[0].y0);
-        assert!(narrow.w <= 100);
+    }
+
+    #[test]
+    fn a_narrow_window_wraps_the_controls() {
+        let c = controls(&rows(), 1.0, 190.0, None);
+        assert!(c.buttons[3].y0 > c.buttons[2].y0);
+        assert!(c.w <= 200);
+    }
+
+    #[test]
+    fn text_is_cut_to_its_room_and_any_character_draws() {
+        let c = text_card(&[Line::new(14.0, false, "a name far too long for this \u{b7} \u{1f411} card", BRIGHT)], 1.0, 120.0, None);
+        assert!(c.w <= 122);
+        // premultiplied: no channel above the alpha
+        assert!(c.px.chunks_exact(4).all(|p| p[0].max(p[1]).max(p[2]) <= p[3]));
     }
 }

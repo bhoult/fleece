@@ -18,12 +18,12 @@ target/release/fleece --quality 2000  # Electric Sheep's own quality every frame
 target/release/fleece 2k              # render at a size instead: 1080p, 2k (2560x1440), 4k (3840x2160), WxH
 ```
 
-By default fleece renders Electric Sheep's standard frame, 800x592, and scales it to the window with black bars, as the Electric Sheep player shows its 800x592 videos. At that size this machine gets roughly 700–2,500 samples per pixel per frame at 30 fps without supersampling, and about 60 % of that at the automatic 2x; the server renders each frame at 2,000. `--quality N` holds every frame at N samples per pixel (2,000 runs at about 14–20 fps here). `--es-hd` renders the HD flock's 1280x720, `--render WxH` any fixed size, and `--native` the window's own size.
+By default fleece renders Electric Sheep's standard frame, 800x592, and scales it to the window (Catmull-Rom, so it stays crisp), as the Electric Sheep player shows its 800x592 videos. Where the window's shape leaves room beside the picture, a dim, blurred glow of the picture's edge fills it; `I` or `--backdrop off` brings back black bars. At that size this machine gets roughly 700–2,500 samples per pixel per frame at 30 fps without supersampling, and about 60 % of that at the automatic 2x; the server renders each frame at 2,000. `--quality N` holds every frame at N samples per pixel (2,000 runs at about 14–20 fps here). `--es-hd` renders the HD flock's 1280x720, `--render WxH` any fixed size, and `--native` the window's own size.
 
 <p align="center">
-  <img src="docs/window.jpg" width="880" alt="fleece's window: a sheep of blue, green and orange swirls, with four lines of text and three rows of buttons along the top">
+  <img src="docs/window.jpg" width="880" alt="fleece's window: a sheep of blue, green and orange swirls, a card of text in each top corner, and four rows of buttons in a panel at the bottom">
   <br>
-  <sub>The window at 1280x720. The HUD names the sheep and credits it (electricsheep.247.12341, designed by freakiebeat; artwork by Scott Draves and the Electric Sheep, CC BY), and each button is lit while its setting is on (see "Mouse" below). H hides them.</sub>
+  <sub>The window at 1280x720, its controls up. The card at the top left names the sheep and credits it (artwork by Scott Draves and the Electric Sheep, CC BY, with the designer's name); the one at the right says how fast it renders. Each button is lit while its setting is on (see "Mouse" below). They fade out when the mouse rests.</sub>
 </p>
 
 ## Videos
@@ -91,7 +91,7 @@ The first genre writes the music (its form, meter, chords and tunes), the second
 
 ## Version 2
 
-v2 adds ten things to the show. Electric Sheep's show as it was is still there: `V` switches between the two, and `--classic` starts without them.
+v2 adds eleven things to the show. Electric Sheep's show as it was is still there: `V` switches between the two, and `--classic` starts without them.
 
 <table>
   <tr>
@@ -115,6 +115,7 @@ v2 adds ten things to the show. Electric Sheep's show as it was is still there: 
 | Drift | D | `--drift on/off` | on | A slow camera move: zoom in by up to a third, pan a tenth of the frame and turn a few degrees, on periods of 29 to 61 seconds that never line up. |
 | Hue | U | `--hue on/off` | off | Palette drift: the palette's hues turn once every 96 seconds. |
 | Wobble | W | `--wobble on/off` | on | Motion for every sheep. Each new sheep, real or bred, gets one or two of fleece's own `<motion>` elements: a variation's weight, an xform's size, position or colour swinging one or two times a loop, so the loop still closes. They are tested at four phases of the loop like any new sheep, and dropped if they make it go dark. They are saved with the flock (marked `fleece_extra`) and play only while wobble is on. |
+| Backdrop | I | `--backdrop on/off` | on | The picture's edge glowing, dim and out of focus, beside it in a window of another shape, in place of black bars. Only in the window: recordings, videos and stills are the picture alone. |
 | 3D | 3 | `--tilt 0-2` | off | A 3D camera: the flame tilted back in perspective, swaying slowly, and with depth of field at 2. See "3D" below. |
 | Audio | A | `--audio [MUSIC]`, `--audio-strength 0-3` | off | The music drives the show (see below): off, low, medium (what `--audio` gives) or high. |
 | Music | N, J, Y | `--music GENRE[+GENRE]` | off | Experimental: music fleece makes up as it plays, which the show then follows (see below); J adds a secondary genre that drums for the primary, and Y skips to the next song. |
@@ -210,7 +211,7 @@ Electric Sheep's pictures are ordinary flam3 renders: the chaos game, log-densit
   - its bounding-box framing;
   - a check of the framed view at four turns of the loop. The mean channel must stay at 8 or more; that is fleece's own rule.
 - flam3's test looks at [-1, 1]² at one angle only. About one sheep in ten that passes it, and one untested mutation in five, goes nearly black on screen somewhere in its loop. With the view check, none did in 300 of each (`--mutcheck`).
-- Each candidate gets up to ten tries and keeps the best. Mutations are bred on the breeder thread too; the HUD says BREEDING A MUTATION until it morphs in.
+- Each candidate gets up to ten tries and keeps the best. Mutations are bred on the breeder thread too; the title card says "breeding a mutation" until it morphs in.
 - Votes: Up likes the sheep on screen, Down dislikes it and moves on. The 32-sheep flock and its ratings are saved to `~/.local/share/fleece/flock.flam3` and carry over to the next run (`--fresh` starts over).
 
 **Real sheep (the genebank)**
@@ -245,7 +246,7 @@ Both run the chaos game on the same frame and add into one picture.
 - **GPU:** an OpenGL compute shader runs 262,144 walkers, 64 iterations a dispatch.
   - Each work group caches its time sample's xforms, palette and xform-choice table in shared memory.
   - Points are added with 64-bit atomics: two per point instead of four (NVIDIA).
-  - For every sheep (and every edge) a shader with only the variations it uses is compiled in the background (KHR_parallel_shader_compile). It is up to about 2x faster than the general one. The HUD says SHADER TUNED once it is in use.
+  - For every sheep (and every edge) a shader with only the variations it uses is compiled in the background (KHR_parallel_shader_compile). It is up to about 2x faster than the general one. The card at the top right says "tuned shader" once it is in use.
   - The number of dispatches per frame adapts to keep the GPU busy for about 85% of the display's frame time.
 - **CPU:** one worker per core except one, at nice 5, so the desktop and the render thread come first.
   - The workers use AVX2: eight walkers per vector, each picking its own xform. Per-xform values are looked up with vpermps, and sin, cos, atan2, ln, exp and pow are eight-lane polynomials accurate to about 1 ulp.
@@ -285,19 +286,21 @@ At 1280x720 and 30 Hz that is about 150-350 samples per pixel per frame. Electri
 | O / T | glow (off, subtle, soft, strong) / trails (off, short, long) |
 | X | supersampling: automatic, 1x, 2x, 4x |
 | L / D / U / W | auto levels / camera drift / palette (hue) drift / wobble (motion for every sheep) |
+| I | backdrop: the picture's glow beside it, or black bars |
 | 3 | 3D camera: flat, tilted, tilted with depth of field |
 | A | audio: the music drives the show, off / low / medium / high |
 | N | music: fleece's own, off / ambient / techno / synthwave / lo-fi / polka / tavern / ska / mariachi / indonesian / starconflict / celtic / western (the primary genre) |
 | J | music's secondary genre (drums and half the instruments): none, then each genre but the primary |
 | Y | next song: a new piece of the music playing, crossfaded at the next bar |
 | Z | optimize: find settings that keep up with the display's refresh rate (below) |
-| H | hide the text and buttons / show them again (a recording's REC line stays) |
+| H | put the interface away / back (a recording's clock stays) |
+| Tab | the interface stays up / fades when the mouse rests |
 | F, F11, double click | fullscreen |
 | Esc, Q | quit |
 
-**Optimize (Z).** The GPU's share of each frame adapts to the display's frame time, but the rest of the frame (density estimation, the spatial filter, glow, waiting for the CPU) comes on top, so a busy frame can miss the display's refresh. Z measures the frame rate for a second and a half and, while it is below the display's rate, tries cheaper settings one at a time, least visible first: fewer samples per frame (70 %, then 55 %, then 40 % of the frame time; trails hide the extra noise), no supersampling, at most 1080 lines, the GPU alone. Each is measured for a second and a half and kept only if the frame rate rose; the HUD shows what it is trying, and then what it kept. Z again stops it. The window does this by itself a few seconds after it opens, once the first sheep's own shader runs (`--optimize off` leaves the settings alone).
+**Optimize (Z).** The GPU's share of each frame adapts to the display's frame time, but the rest of the frame (density estimation, the spatial filter, glow, waiting for the CPU) comes on top, so a busy frame can miss the display's refresh. Z measures the frame rate for a second and a half and, while it is below the display's rate, tries cheaper settings one at a time, least visible first: fewer samples per frame (70 %, then 55 %, then 40 % of the frame time; trails hide the extra noise), no supersampling, at most 1080 lines, the GPU alone. Each is measured for a second and a half and kept only if the frame rate rose; a note shows what it is trying, and then what it kept. Z again stops it. The window does this by itself a few seconds after it opens, once the first sheep's own shader runs (`--optimize off` leaves the settings alone).
 
-**Mouse.** Under the text are three rows of buttons, one for each key above, each labelled with its key and lit when its setting is on: the show (previous, next, like, dislike, mutate, pause, speed, record, save, fullscreen, hide, quit), v2's effects and the music (with NEXT SONG while it plays), and the renderer (CPU, GPU, blur, render size, credit). Clicking one does what its key does. Once hidden (H or its button), only the H key brings them back. In fullscreen the pointer shows only while the mouse moves. In a headless run, a capital letter in `--keys` clicks that key's button (`--keys "30:O"` clicks GLOW), which tests the buttons without a display.
+**Mouse.** Moving the mouse brings up the interface: the sheep and its credit, how the renderer is doing, and at the bottom the controls, one button for each key above, labelled with its key and lit when its setting is on. They are in four rows: the show, how it looks, the sound and the renderer. Resting the mouse on a button says what it does; clicking one does what its key does. Three and a half seconds after the mouse stops, unless it is over the controls or the show is paused, all of it fades out; Tab keeps it up. Each new sheep's name and credit come up for seven seconds by themselves, and a key pressed while the controls are away answers with a short note. H puts everything away until H is pressed again. In fullscreen the pointer shows only while the mouse moves. In a headless run, a capital letter in `--keys` clicks that key's button (`--keys "30:O"` clicks Glow), which tests the buttons without a display.
 
 A size given on the command line (`1080p`, `2k`, `4k`, `WxH`) is rendered at full resolution, and so is fullscreen started from it. With `--native`, the window and fullscreen are rendered at most 1080 lines tall: a 4K screen gets a 2x upscale and four times the samples per pixel. `--scale F` sets the render size relative to the window, for example `4k --fullscreen --scale 0.5`.
 
@@ -333,7 +336,7 @@ Videos get v2's look by default, like the window: automatic supersampling, glow,
   - The sheep's name and credit are burned into the bottom left of the first 10 seconds of each video and recording, wrapped to fit, then fade out over a second (`--credit-secs N` changes the 10). `--credit off` leaves the frames clean.
   - Either way, every video and recording carries the credits for every sheep that appeared: in the file's metadata (title, artist, comment, description, copyright; a stream-copy remux after encoding) and in `FILE.credits.txt` next to it.
   - Licences follow the sheep: designed sheep are CC BY, evolved ones CC BY-NC, and anything bred from an evolved sheep stays CC BY-NC.
-- The HUD's second line always shows the credit: "artwork by Scott Draves and the Electric Sheep", the licence (CC BY-NC for evolved sheep, CC BY for designed ones) and the designer. For fleece's own random sheep it credits flam3 instead.
+- The card at the top left shows the credit, whenever the interface is up and for seven seconds as each new sheep appears (H turns that off too): "artwork by Scott Draves and the Electric Sheep", the licence (CC BY-NC for evolved sheep, CC BY for designed ones) and the designer. For fleece's own random sheep it credits flam3 instead.
 
 The headless modes use SDL's offscreen driver, so the context is made on the GPU through EGL and no display is needed. They never touch the saved flock.
 
@@ -356,7 +359,8 @@ The headless modes use SDL's offscreen driver, so the context is made on the GPU
 | `src/cpu.rs`, `src/cpuvar.rs` | the AVX2 chaos game, the worker pool, the variations in eight lanes |
 | `src/fmath.rs`, `src/simd.rs` | eight-lane math (simd.rs from FRAKTAL256's Rust port) |
 | `src/gl.rs`, `src/sdl.rs` | the OpenGL loader and the SDL2 calls |
-| `src/hud.rs`, `src/png.rs` | the 5x7 text and a PNG writer |
+| `src/hud.rs`, `src/png.rs` | the interface's cards, buttons and text; a PNG writer |
+| `assets/ui-font.bin` | the interface's font: Lato Medium and Bold (© Łukasz Dziedzic, SIL Open Font License 1.1, `assets/ui-font-LICENSE.txt`) as bitmaps, baked by `tools/ui_font.py` |
 | `assets/flam3-palettes.bin` | flam3's 701 palettes (from flam3-palettes.xml) |
 | `docs/` | the README's pictures: the screenshots (headless runs at 1280x720, `--frames 241 --every 80 --out DIR --seed N`, frame 240; seeds 99, 21 and 11), the clip (ten minutes of the show, 9:25 to 9:36) and the videos' thumbnails |
 

@@ -3,13 +3,13 @@
 //! the HUD and the keys.
 
 use crate::gpu::{self, Gpu};
-use crate::hud::{self, Hud, Item, Style};
+use crate::hud::{self, Icon, Item, Line};
 use crate::render::{Renderer, Stats};
 use crate::sample::Sample;
 use crate::sdl::{self, Window};
 use crate::show::{self, Look, Show};
 use crate::{Opts, png, tone_of};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Time samples per frame (motion blur) and the shutter in Electric Sheep frames.
 const BLUR_SAMPLES: usize = 64;
@@ -31,6 +31,8 @@ pub struct Fx {
     pub drift: bool,
     pub hue: bool,
     pub wobble: bool,
+    /// the picture carried on, out of focus, beside it in a window of another shape
+    pub backdrop: bool,
     /// 3D camera: 0 flat, 1 tilted, 2 tilted with depth of field
     pub tilt: u8,
     /// how strongly the music drives the show: 0 off, 1 low, 2 medium, 3 high
@@ -38,8 +40,8 @@ pub struct Fx {
 }
 
 impl Fx {
-    pub const CLASSIC: Fx = Fx { glow: 0, trails: 0, levels: false, drift: false, hue: false, wobble: false, tilt: 0, audio: 0 };
-    pub const V2: Fx = Fx { glow: 2, trails: 1, levels: true, drift: true, hue: false, wobble: true, tilt: 0, audio: 0 };
+    pub const CLASSIC: Fx = Fx { glow: 0, trails: 0, levels: false, drift: false, hue: false, wobble: false, backdrop: false, tilt: 0, audio: 0 };
+    pub const V2: Fx = Fx { glow: 2, trails: 1, levels: true, drift: true, hue: false, wobble: true, backdrop: true, tilt: 0, audio: 0 };
 }
 
 /// Z: steps through cheaper settings until the show keeps up with the
@@ -72,7 +74,22 @@ const OPT_SETTLE: f64 = 1.5;
 /// The optimizer's steps, the least visible first: fewer samples per frame
 /// (trails hide the extra noise), no supersampling, fewer still, 1080 lines
 /// at most, the GPU alone (when waiting on the CPU costs more than its share).
-const OPT_STEPS: [&str; 6] = ["ITERATIONS 70%", "SUPERSAMPLE 1X", "ITERATIONS 55%", "1080P", "CPU OFF", "ITERATIONS 40%"];
+const OPT_STEPS: [&str; 6] = ["70% iterations", "supersampling 1x", "55% iterations", "1080p", "CPU off", "40% iterations"];
+
+/// The interface's cards on the GPU: what plays, how it runs, the controls,
+/// what the control under the mouse does, a note, the recording.
+const TITLE: usize = 0;
+const STATS: usize = 1;
+const CONTROLS: usize = 2;
+const TIP: usize = 3;
+const NOTE: usize = 4;
+const REC: usize = 5;
+/// Seconds the interface stays after the mouse last moved, the title card
+/// after a sheep comes up, a note, and the time cards take to fade.
+const STAY: f32 = 3.5;
+const TITLE_STAY: f32 = 7.0;
+const NOTE_STAY: f32 = 2.2;
+const FADE: f32 = 0.25;
 
 /// How strongly the music moves the picture (A: off, low, medium, high): a
 /// factor on every response to it.
@@ -118,11 +135,25 @@ pub struct App {
     speed: usize,
     paused: bool,
     blur: bool,
+    /// the interface: shown at all (H), and whether it stays (Tab) or fades
+    /// once the mouse rests
     hud: bool,
+    pinned: bool,
+    ui_until: Instant,
+    title_until: Instant,
+    /// how far each card has faded in, and when that was
+    fades: [f32; 6],
+    faded_at: Instant,
+    /// what each card's bitmap was drawn from (drawn again when it changes)
+    drawn: [String; 6],
+    /// the controls' box (drawable pixels: left, top, width, height)
+    dock: [f64; 4],
+    /// a passing note, and until when
+    note: Option<(String, Instant)>,
     hud_at: Instant,
     /// the HUD wants redrawing now (a key, the mouse over another button)
     hud_dirty: bool,
-    /// the mouse (drawable pixels), the HUD's buttons (overlay pixels), the
+    /// the mouse (drawable pixels), the HUD's buttons (drawable pixels), the
     /// one under the mouse, and until when the pointer shows in fullscreen
     /// after the mouse moved
     mouse: Option<(f64, f64)>,
@@ -263,6 +294,15 @@ impl App {
             paused: false,
             blur: true,
             hud: o.hud,
+            // a run without a window shows everything all the time
+            pinned: headless,
+            ui_until: Instant::now() + Duration::from_secs(6),
+            title_until: Instant::now(),
+            fades: [0.0; 6],
+            faded_at: Instant::now(),
+            drawn: Default::default(),
+            dock: [0.0; 4],
+            note: None,
             hud_at: Instant::now(),
             hud_dirty: true,
             mouse: None,
@@ -355,6 +395,7 @@ impl App {
         let (bw, bh) = (self.r.gpu.bw, self.r.gpu.bh);
         let mid = self.show.samples(n, shutter, bw, bh, &self.look, &mut self.samples);
         self.build_ms += (t_build.elapsed().as_secs_f64() * 1000.0 - self.build_ms) * 0.1;
+        self.r.gpu.dither = self.fx != Fx::CLASSIC;
         let mut tone = tone_of(&mid);
         // the music's brightness, on top of auto-levels (which leaves it out
         // of what it steers): louder is brighter, each beat a flash; the
@@ -411,7 +452,7 @@ impl App {
         if self.samples_wait && crate::samples::settled() {
             self.samples_wait = false;
             if crate::samples::ready() {
-                self.opt_note = Some(("SAMPLES LOADED (FROM THE NEXT PIECE)".into(), Instant::now()));
+                self.opt_note = Some(("Recorded instruments loaded, from the next piece on".into(), Instant::now()));
             }
         }
         if let Some(s) = st {
@@ -503,39 +544,10 @@ impl App {
         let (dw, dh) = self.screen();
         if !self.headless && self.show.cur.id != self.titled {
             self.titled = self.show.cur.id;
+            self.title_until = Instant::now() + Duration::from_secs_f32(TITLE_STAY);
             self.win.set_title(&format!("fleece: sheep {} ({})", self.show.cur.id, self.show.cur.genome.name));
         }
-        // hidden, the HUD still shows that a recording is on
-        let shown = self.hud || self.rec.is_some();
-        if !self.hud && shown && (self.hud_dirty || self.hud_at.elapsed().as_secs_f64() > 0.25) {
-            let h = Hud::new(&self.rec_line().into_iter().collect::<Vec<_>>());
-            self.r.gpu.set_hud(h.w, h.h, &h.px);
-            self.hud_at = Instant::now();
-            self.hud_dirty = false;
-        }
-        if self.hud && (self.hud_dirty || self.hud_at.elapsed().as_secs_f64() > 0.25) {
-            // wrapped to the window, so nothing is cut off
-            let max = ((dw / (dh / 540).max(1)).saturating_sub(40) / 6) as usize;
-            let mut rows: Vec<Vec<Item>> = self
-                .hud_lines()
-                .into_iter()
-                .flat_map(|l| {
-                    let (style, text) = match l.chars().next() {
-                        Some('~') => (Style::Dim, l[1..].to_string()),
-                        Some('*') => (Style::Red, l[1..].to_string()),
-                        _ => (Style::Plain, l),
-                    };
-                    wrap(&text, max).into_iter().map(move |w| vec![Item::text(w.trim_start(), style)])
-                })
-                .collect();
-            rows.extend(self.button_rows());
-            let hover = self.mouse.and_then(|(x, y)| self.hud_point(x, y));
-            let h = Hud::panel(&rows, max as u32 * 6, hover);
-            self.r.gpu.set_hud(h.w, h.h, &h.px);
-            self.buttons = h.buttons;
-            self.hud_at = Instant::now();
-            self.hud_dirty = false;
-        }
+        let cards = self.interface(dw, dh);
         // full screen hides the mouse pointer until the mouse moves
         let cursor = !self.win.is_fullscreen() || self.pointer_until.is_some_and(|t| Instant::now() < t);
         if !self.headless && cursor != self.cursor {
@@ -543,165 +555,301 @@ impl App {
             self.cursor = cursor;
         }
         self.record_frame();
-        let s = (dh / 540).max(1);
-        // the picture's shape kept, with black bars, as Electric Sheep's player shows its 800x592 videos
+        // the picture's shape kept, as Electric Sheep's player shows its 800x592
+        // videos: black bars beside it, or v2's backdrop
         let (ar, aw) = (self.rw as f32 / self.rh as f32, dw as f32 / dh as f32);
         let (w, h) = if ar > aw { (2.0, 2.0 * aw / ar) } else { (2.0 * ar / aw, 2.0) };
-        self.r.gpu.present(dw, dh, [-w / 2.0, -h / 2.0, w, h], shown.then_some(s));
+        self.r.gpu.present(dw, dh, [-w / 2.0, -h / 2.0, w, h], self.fx.backdrop, &cards);
         if !self.headless {
             self.win.swap();
         }
     }
 
-    fn hud_lines(&self) -> Vec<String> {
+    /// One line about the sheep, for a headless run's log.
+    fn status_line(&self) -> String {
         let st = self.show.status();
-        let phase = match st.edge {
-            Some(e) => format!("EDGE {:.0}%", e * 100.0),
-            None => format!("LOOP {}/{}", st.loop_no.min(show::LOOPS), show::LOOPS),
+        format!("sheep {}  {}  {}", st.id, st.name, self.phase(&st).join("  "))
+    }
+
+    /// Where the show is, how the sheep is rated, and how much it looks like
+    /// a real one.
+    fn phase(&self, st: &show::Status) -> Vec<String> {
+        let mut v = vec![match st.edge {
+            Some(e) => format!("morphing in, {:.0}%", e * 100.0),
+            None => format!("loop {} of {}", st.loop_no.min(show::LOOPS), show::LOOPS),
+        }];
+        if st.rating != 0 {
+            v.push(format!("rated {:+}", st.rating));
+        }
+        if let Some(t) = st.taste {
+            v.push(format!("taste {:.0}%", t * 100.0));
+        }
+        if self.show.mutating() {
+            v.push("breeding a mutation".into());
+        }
+        v
+    }
+
+    /// A note over the picture for `secs` seconds.
+    fn tell(&mut self, text: String, secs: f32) {
+        self.note = Some((text, Instant::now() + Duration::from_secs_f32(secs)));
+    }
+
+    /// Says what key `c` just did, while the controls that would show it are away.
+    fn say(&mut self, c: char) {
+        let c = if c == '=' { '+' } else { c };
+        let text = match c {
+            'h' if self.hud => "Controls: shown".to_string(),
+            'h' => "Controls hidden: H brings them back".into(),
+            '\t' if self.pinned => "Controls: stay".into(),
+            '\t' => "Controls: fade when the mouse rests".into(),
+            _ if !self.hud || self.fades[CONTROLS] > 0.5 => return,
+            '^' => "Liked".into(),
+            '_' => "Disliked".into(),
+            'm' => "Breeding a mutation".into(),
+            '-' | '+' => format!("Speed: {}x", SPEEDS[self.speed]),
+            'p' => (if self.paused { "Paused: the picture refines" } else { "Playing" }).into(),
+            // these say so themselves, or show
+            's' | 'r' | 'f' | 'z' | '<' | '>' | ' ' | 'y' => return,
+            c => {
+                let rows = self.control_rows();
+                let Some(it) = rows.iter().flat_map(|r| &r.1).find(|it| it.action == c) else { return };
+                if it.value.is_empty() { format!("{}: {}", it.label, if it.on { "on" } else { "off" }) } else { it.say() }
+            }
         };
-        let rating = if st.rating != 0 { format!("  RATING {:+}", st.rating) } else { String::new() };
-        let rating = match st.taste {
-            Some(t) => format!("{rating}  TASTE {:.0}%", t * 100.0),
-            None => rating,
-        };
-        let g = |v: f64| if v >= 1e9 { format!("{:.2} G", v / 1e9) } else { format!("{:.0} M", v / 1e6) };
+        self.tell(text, NOTE_STAY);
+    }
+
+    /// Whether the mouse is over the controls.
+    fn over_controls(&self) -> bool {
+        let [x, y, w, h] = self.dock;
+        self.mouse.is_some_and(|m| m.0 >= x && m.0 < x + w && m.1 >= y && m.1 < y + h)
+    }
+
+    /// Draws again those of the interface's cards that changed, and says which
+    /// to lay over the picture and how far each has faded in.
+    fn interface(&mut self, dw: u32, dh: u32) -> Vec<(usize, f32)> {
+        let now = Instant::now();
+        let step = if self.headless { 1.0 } else { (now - self.faded_at).as_secs_f32() / FADE };
+        self.faded_at = now;
+        let up = self.hud && (self.pinned || self.paused || now < self.ui_until || self.over_controls());
+        let mut want = [false; 6];
+        want[TITLE] = up || (self.hud && now < self.title_until);
+        want[STATS] = up;
+        want[CONTROLS] = up;
+        want[TIP] = up && self.hover.is_some();
+        // the optimizer's progress and result, then whatever was said last
+        let told = self
+            .opt
+            .as_ref()
+            .map(|o| {
+                let fps = (self.frame - o.frame0) as f64 / o.t0.elapsed().as_secs_f64().max(0.1);
+                let what = o.step.map_or("measuring".to_string(), |i| format!("trying {}", OPT_STEPS[i]));
+                format!("Optimizing for {:.0} fps: {what}, {fps:.0} fps", 1.0 / self.period)
+            })
+            .or(self.note.as_ref().filter(|n| now < n.1).map(|n| n.0.clone()))
+            .or(self.opt_note.as_ref().filter(|n| n.1.elapsed().as_secs() < 6).map(|n| n.0.clone()));
+        want[NOTE] = told.is_some();
+        want[REC] = self.rec.is_some();
+        for (f, w) in self.fades.iter_mut().zip(want) {
+            *f = (*f + if w { step } else { -step }).clamp(0.0, 1.0);
+        }
+        // numbers move four times a second, a press or the mouse shows at once
+        let fresh = self.hud_dirty || self.hud_at.elapsed().as_secs_f64() > 0.25;
+        if fresh {
+            self.hud_at = now;
+            self.hud_dirty = false;
+        }
+        let (w, h) = (dw as f32, dh as f32);
+        let u = (h / 1080.0).min(w / 1400.0).max(0.9);
+        let m = (18.0 * u).round();
+        let narrow = w < 1000.0 * u;
+        let size = format!("{dw} {dh} ");
+        if fresh && want[TITLE] {
+            let st = self.show.status();
+            let mut lines = vec![Line::new(19.0, true, &st.name, hud::BRIGHT)];
+            // the credit whole, on two lines where it is narrow
+            let parts = credit_parts(&st.name, &st.nick, st.nc);
+            let parts = if narrow { parts } else { vec![parts.join("  \u{b7}  ")] };
+            lines.extend(parts.into_iter().map(|p| Line::new(12.5, false, p, hud::SOFT)));
+            lines.push(Line::new(12.5, false, self.phase(&st).join("  \u{b7}  "), hud::FAINT));
+            self.lay(TITLE, &size, &lines, u, if narrow { w - 2.0 * m } else { 0.62 * w }, None, |_| (m, m));
+        }
+        // no room beside the title: the first line alone, under it
+        if fresh && want[STATS] && narrow {
+            let line = self.stats_lines().swap_remove(0);
+            self.lay(STATS, &size, &[line], u, w - 2.0 * m, None, |_| (m, m + 108.0 * u));
+        } else if fresh && want[STATS] {
+            let lines = self.stats_lines();
+            self.lay(STATS, &size, &lines, u, 0.34 * w, None, |c| (w - m - c.0, m));
+        }
+        if fresh && want[CONTROLS] {
+            let rows = self.control_rows();
+            let mut key = format!("{size}{:?}", self.hover);
+            for it in rows.iter().flat_map(|r| &r.1) {
+                key += &format!("|{}{}{}{:?}", it.action, it.say(), it.on, it.icon);
+            }
+            if key != self.drawn[CONTROLS] {
+                let card = hud::controls(&rows, u, w - 2.0 * m, self.hover);
+                let (x, y) = (((w - card.w as f32) / 2.0).round() as i32, (h - m) as i32 - card.h as i32);
+                self.r.gpu.set_card(CONTROLS, x, y, card.w, card.h, &card.px);
+                self.dock = [x as f64, y as f64, card.w as f64, card.h as f64];
+                self.buttons = card.buttons;
+                for b in &mut self.buttons {
+                    (b.x0, b.x1, b.y0, b.y1) = (b.x0 + x, b.x1 + x, b.y0 + y, b.y1 + y);
+                }
+                self.drawn[CONTROLS] = key;
+            }
+        }
+        // the tip over its button, a note above the controls (or where they were)
+        let above = if up { self.dock[1] as f32 } else { h } - m * 0.6;
+        if let (true, Some(b)) = (want[TIP], self.hover.and_then(|c| self.buttons.iter().find(|b| b.action == c)).copied()) {
+            let line = Line::new(12.5, true, format!("{}  ", hud::key_name(b.action)), hud::BRIGHT).and(about(b.action), hud::SOFT);
+            let mid = (b.x0 + b.x1) as f32 / 2.0;
+            self.lay(TIP, &format!("{size}{mid}"), &[line], u, w - 2.0 * m, None, |c| {
+                ((mid - c.0 / 2.0).clamp(m, (w - m - c.0).max(m)), above - c.1)
+            });
+        }
+        if let Some(text) = told {
+            let lift = if self.fades[TIP] > 0.0 { 44.0 * u } else { 0.0 };
+            let line = Line::new(15.0, false, text, hud::BRIGHT);
+            self.lay(NOTE, &format!("{size}{above}{lift}"), &[line], u, w - 2.0 * m, None, |c| ((w - c.0) / 2.0, above - lift - c.1));
+        }
+        if let Some(r) = &self.rec {
+            let s = r.seconds() as u64;
+            let line = Line::new(14.0, true, format!("{}:{:02}", s / 60, s % 60), hud::BRIGHT);
+            let line = line.and(if r.has_sound() { "   with sound" } else { "   no sound" }, hud::SOFT);
+            let line = line.and(if self.burn_credit { "   R stops" } else { "   credit in metadata only   R stops" }, hud::FAINT);
+            // between the other two cards where it fits, else below them
+            let y = if w >= 1500.0 * u { m } else if narrow { m + 152.0 * u } else { m + 92.0 * u };
+            self.lay(REC, &format!("{size}{y}"), &[line], u, w - 2.0 * m, Some(Icon::Record), |c| ((w - c.0) / 2.0, y));
+        }
+        (0..6).filter(|&i| self.fades[i] > 0.0).map(|i| (i, self.fades[i] * self.fades[i] * (3.0 - 2.0 * self.fades[i]))).collect()
+    }
+
+    /// Draws card `i` of `lines` (unless it is as it was), placed by its size.
+    #[allow(clippy::too_many_arguments)]
+    fn lay(&mut self, i: usize, key: &str, lines: &[Line], u: f32, max_w: f32, icon: Option<Icon>, at: impl Fn((f32, f32)) -> (f32, f32)) {
+        let mut key = key.to_string();
+        for p in lines.iter().flat_map(|l| &l.parts) {
+            key.push('|');
+            key += &p.0;
+        }
+        if key == self.drawn[i] {
+            return;
+        }
+        let c = hud::text_card(lines, u, max_w, icon);
+        let (x, y) = at((c.w as f32, c.h as f32));
+        self.r.gpu.set_card(i, x.round() as i32, y.round() as i32, c.w, c.h, &c.px);
+        self.drawn[i] = key;
+    }
+
+    /// How the renderer is doing.
+    fn stats_lines(&self) -> Vec<Line> {
+        let st = self.show.status();
+        let g = |v: f64| if v >= 1e9 { format!("{:.1} G/s", v / 1e9) } else { format!("{:.0} M/s", v / 1e6) };
+        let place = self.show.place();
+        let dot = "  \u{b7}  ";
         vec![
-            format!("SHEEP {}  {}  {}{}", st.id, st.name, phase, rating),
-            credit(&st.name, &st.nick, st.nc),
-            format!(
-                "GPU {}/S{}   CPU {}/S ({} THREADS{})   QUALITY {:.0}{}   {:.0} FPS   {}X{}{}",
-                g(self.rate_gpu),
-                if self.r.use_gpu { "" } else { " (OFF)" },
-                g(self.rate_cpu),
-                self.r.workers(),
-                if self.r.use_cpu { "" } else { ", OFF" },
-                self.quality,
-                if self.target_q.is_some() { " (FIXED)" } else { "" },
-                self.fps,
-                self.rw,
-                self.rh,
-                if self.fixed == Some(crate::ES_SIZE) { " (ELECTRIC SHEEP)" } else { "" }
+            Line::new(19.0, true, format!("{:.0} fps", self.fps), hud::BRIGHT)
+                .and(format!("   {:.0} samples a pixel{}", self.quality, if self.target_q.is_some() { ", fixed" } else { "" }), hud::SOFT),
+            Line::new(
+                12.5,
+                false,
+                format!(
+                    "{}x{}{dot}GPU {}{dot}CPU {}",
+                    self.rw,
+                    self.rh,
+                    if self.r.use_gpu { g(self.rate_gpu) } else { "off".into() },
+                    if self.r.use_cpu { format!("{}, {} threads", g(self.rate_cpu), self.r.workers()) } else { "off".into() },
+                ),
+                hud::SOFT,
             ),
-            format!(
-                "HISTORY {}/{}   FLOCK {}   BRED {}  REJECTED {}   SHADER {}   SPEED {}X{}{}{}",
-                self.show.place().0,
-                self.show.place().1,
-                st.flock,
-                st.tested - st.rejected,
-                st.rejected,
-                if self.r.gpu.specialised() { "TUNED" } else { "GENERAL" },
-                SPEEDS[self.speed],
-                if self.blur { "" } else { "   NO BLUR" },
-                if self.show.mutating() { "   BREEDING A MUTATION" } else { "" },
-                if self.paused { "   PAUSED (REFINING)" } else { "" }
+            Line::new(
+                12.5,
+                false,
+                format!(
+                    "sheep {} of {}{dot}flock {}{dot}{} bred, {} rejected{dot}{} shader",
+                    place.0,
+                    place.1,
+                    st.flock,
+                    st.tested - st.rejected,
+                    st.rejected,
+                    if self.r.gpu.specialised() { "tuned" } else { "general" },
+                ),
+                hud::FAINT,
             ),
         ]
-        .into_iter()
-        .chain(self.opt.as_ref().map(|o| {
-            let fps = (self.frame - o.frame0) as f64 / o.t0.elapsed().as_secs_f64().max(0.1);
-            match o.step {
-                Some(i) => format!("*OPTIMIZING FOR {:.0} FPS: TRYING {} ({fps:.0} FPS)", 1.0 / self.period, OPT_STEPS[i]),
-                None => format!("*OPTIMIZING FOR {:.0} FPS: MEASURING ({fps:.0} FPS)", 1.0 / self.period),
-            }
-        }))
-        .chain(self.opt_note.as_ref().filter(|n| n.1.elapsed().as_secs() < 10).map(|n| format!("*{}", n.0)))
-        .chain(self.rec_line())
-        .collect()
     }
 
-    /// The HUD's line while recording.
-    fn rec_line(&self) -> Option<String> {
-        self.rec.as_ref().map(|r| {
-            format!(
-                "*REC {}:{:02}  {}{}  CREDIT {}  (R TO STOP)",
-                r.seconds() as u64 / 60,
-                r.seconds() as u64 % 60,
-                r.path,
-                if r.has_sound() { "  WITH SOUND" } else { "" },
-                if self.burn_credit { "ON" } else { "OFF (METADATA ONLY)" }
-            )
-        })
-    }
-
-    /// The HUD's buttons, each labelled with its key and lit when its setting
-    /// is on: the show, v2's effects and the music, the renderer.
-    fn button_rows(&self) -> Vec<Vec<Item>> {
+    /// The controls, in rows: the show, how it looks, the sound, the
+    /// renderer. Each is lit when its setting is on.
+    fn control_rows(&self) -> Vec<(&'static str, Vec<Item>)> {
+        use crate::music::GENRES;
         let f = &self.fx;
         let classic = *f == Fx::CLASSIC;
         let lines = |n: u32| self.fixed.is_none() && self.rh == n;
-        let mut rows = vec![
-            vec![
-                Item::button("LEFT", "PREVIOUS", '<', false),
-                Item::button("RIGHT", "NEXT", '>', false),
-                Item::button("UP", "LIKE", '^', false),
-                Item::button("DOWN", "DISLIKE", '_', false),
-                Item::button("M", "MUTATE", 'm', self.show.mutating()),
-                Item::button("P", "PAUSE", 'p', self.paused),
-                Item::button("-", "SLOWER", '-', false),
-                Item::text(format!("SPEED {}X", SPEEDS[self.speed]), Style::Dim),
-                Item::button("+", "FASTER", '+', false),
-                Item::button("R", "RECORD", 'r', self.rec.is_some()),
-                Item::button("S", "SAVE", 's', false),
-                Item::button("F", "FULLSCREEN", 'f', !self.headless && self.win.is_fullscreen()),
-                Item::button("H", "HIDE", 'h', false),
-                Item::button("ESC", "QUIT", 'q', false),
-            ],
-            vec![
-                Item::button("V", if classic { "CLASSIC" } else { "V2" }, 'v', !classic),
-                Item::button("O", format!("GLOW {}", ["OFF", "SUBTLE", "SOFT", "STRONG"][f.glow as usize % 4]), 'o', f.glow > 0),
-                Item::button("T", format!("TRAILS {}", ["OFF", "SHORT", "LONG"][f.trails as usize % 3]), 't', f.trails > 0),
-                Item::button("X", format!("SUPERSAMPLE {}", self.ss_label()), 'x', self.r.gpu.os > 1),
-                Item::button("L", if f.levels { format!("LEVELS {:+.1}", self.exposure / 2f64.ln()) } else { "LEVELS".into() }, 'l', f.levels),
-                Item::button("D", "DRIFT", 'd', f.drift),
-                Item::button("U", "HUE", 'u', f.hue),
-                Item::button("W", "WOBBLE", 'w', f.wobble),
-                Item::button("3", ["3D", "3D TILT", "3D TILT+DOF"][f.tilt as usize % 3], '3', f.tilt > 0),
-                Item::button("A", format!("AUDIO {}", ["OFF", "LOW", "MEDIUM", "HIGH"][f.audio as usize % 4]), 'a', f.audio > 0),
-                Item::button(
-                    "N",
-                    match self.music_id() {
-                        Some(id) => format!("MUSIC {}", crate::music::GENRES[crate::music::parts(id).0]),
-                        None => "MUSIC".into(),
-                    },
-                    'n',
-                    self.music_id().is_some(),
-                ),
-                Item::button(
-                    "J",
-                    match self.music_with {
-                        Some(g) => format!("SECONDARY {}", crate::music::GENRES[g]),
-                        None => "SECONDARY".into(),
-                    },
-                    'j',
-                    self.music_with.is_some(),
-                ),
-            ],
-            vec![
-                Item::button("C", "CPU", 'c', self.r.use_cpu && self.r.workers() > 0),
-                Item::button("G", "GPU", 'g', self.r.use_gpu),
-                Item::button("B", "BLUR", 'b', self.blur),
-                Item::button("E", "800X592", 'e', self.fixed == Some(crate::ES_SIZE)),
-                Item::button("1", "1080P", '1', lines(1080)),
-                Item::button("2", "2K", '2', lines(1440)),
-                Item::button("4", "4K", '4', lines(2160)),
-                Item::button("K", "CREDIT IN RECORDINGS", 'k', self.burn_credit),
-                Item::button("Z", format!("OPTIMIZE FOR {:.0} FPS", 1.0 / self.period), 'z', self.opt.is_some()),
-            ],
+        let genre = |g: usize| GENRES[g].to_lowercase();
+        let mut sound = vec![
+            Item::new("Music", 'n', self.music_id().is_some()).value(self.music_id().map_or("off".into(), |id| genre(crate::music::parts(id).0))),
+            Item::new("Drummer", 'j', self.music_with.is_some()).value(self.music_with.map_or("its own".into(), genre)),
         ];
-        // while music plays: a new piece of it
         if self.music.is_some() {
-            rows[1].push(Item::button("Y", "NEXT SONG", 'y', false));
+            sound.push(Item::new("Next song", 'y', false));
         }
-        rows
-    }
-
-    /// Drawable pixel (`x`, `y`) on the HUD overlay, if past its corner.
-    fn hud_point(&self, x: f64, y: f64) -> Option<(u32, u32)> {
-        let (_, dh) = self.screen();
-        // as present() draws it: 12 pixels in, `s` drawable pixels per overlay pixel
-        let s = (dh / 540).max(1) as f64;
-        let (hx, hy) = ((x - 12.0) / s, (y - 12.0) / s);
-        (hx >= 0.0 && hy >= 0.0).then_some((hx as u32, hy as u32))
+        sound.push(Item::new("Follow the sound", 'a', f.audio > 0).value(["off", "low", "medium", "high"][f.audio as usize % 4]));
+        let mut look = vec![
+            Item::new("Style", 'v', !classic).value(if classic { "classic" } else { "v2" }),
+            Item::new("Glow", 'o', f.glow > 0).value(["off", "subtle", "soft", "strong"][f.glow as usize % 4]),
+            Item::new("Trails", 't', f.trails > 0).value(["off", "short", "long"][f.trails as usize % 3]),
+            Item::new("Levels", 'l', f.levels),
+            Item::new("Drift", 'd', f.drift),
+            Item::new("Hue", 'u', f.hue),
+            Item::new("Wobble", 'w', f.wobble),
+            Item::new("3D", '3', f.tilt > 0).value(["off", "tilt", "tilt, focus"][f.tilt as usize % 3]),
+            Item::new("Backdrop", 'i', f.backdrop),
+        ];
+        if f.levels {
+            look[3].value = format!("{:+.1}", self.exposure / 2f64.ln()).replace("-0.0", "+0.0");
+        }
+        vec![
+            (
+                "SHOW",
+                vec![
+                    Item::new("", '<', false).icon(Icon::Previous),
+                    Item::new(if self.paused { "Play" } else { "Pause" }, 'p', self.paused).icon(if self.paused { Icon::Play } else { Icon::Pause }),
+                    Item::new("", '>', false).icon(Icon::Next),
+                    Item::new("Like", '^', false),
+                    Item::new("Dislike", '_', false),
+                    Item::new("Mutate", 'm', self.show.mutating()),
+                    Item::new("Slower", '-', false),
+                    Item::new("Faster", '+', false).value(format!("{}x", SPEEDS[self.speed])),
+                    Item::new("Record", 'r', self.rec.is_some()).icon(Icon::Record),
+                    Item::new("Save", 's', false),
+                    Item::new("Fullscreen", 'f', !self.headless && self.win.is_fullscreen()),
+                    Item::new("Stay", '\t', self.pinned),
+                    Item::new("Hide", 'h', false),
+                    Item::new("Quit", 'q', false),
+                ],
+            ),
+            ("LOOK", look),
+            ("SOUND", sound),
+            (
+                "RENDER",
+                vec![
+                    Item::new("800x592", 'e', self.fixed == Some(crate::ES_SIZE)),
+                    Item::new("1080p", '1', lines(1080)),
+                    Item::new("2K", '2', lines(1440)),
+                    Item::new("4K", '4', lines(2160)),
+                    Item::new("Supersample", 'x', self.r.gpu.os > 1).value(format!("{}x{}", self.r.gpu.os, if self.supersample == 0 { " auto" } else { "" })),
+                    Item::new("Motion blur", 'b', self.blur),
+                    Item::new("GPU", 'g', self.r.use_gpu),
+                    Item::new("CPU", 'c', self.r.use_cpu && self.r.workers() > 0),
+                    Item::new("Credit in recordings", 'k', self.burn_credit),
+                    Item::new("Optimize", 'z', self.opt.is_some()).value(format!("{:.0} fps", 1.0 / self.period)),
+                ],
+            ),
+        ]
     }
 
     /// The window's mouse coordinates in drawable pixels.
@@ -710,12 +858,14 @@ impl App {
         (x as f64 * dw as f64 / ww as f64, y as f64 * dh as f64 / wh as f64)
     }
 
-    /// The mouse moved to drawable pixel `p`: the pointer shows for a while
-    /// (in fullscreen), and the button under it lights.
+    /// The mouse moved to drawable pixel `p`: the interface comes up (and the
+    /// pointer, in fullscreen) for a while, and the button under it lights.
     fn mouse_moved(&mut self, p: (f64, f64)) {
         self.mouse = Some(p);
-        self.pointer_until = Some(Instant::now() + std::time::Duration::from_secs(3));
-        let over = if self.hud { self.hud_point(p.0, p.1).and_then(|(x, y)| Hud::hit(&self.buttons, x, y)) } else { None };
+        let now = Instant::now();
+        self.pointer_until = Some(now + Duration::from_secs(3));
+        self.ui_until = self.ui_until.max(now + Duration::from_secs_f32(STAY));
+        let over = if self.hud { hud::hit(&self.buttons, p.0, p.1) } else { None };
         if over != self.hover {
             self.hover = over;
             self.hud_dirty = true;
@@ -723,13 +873,19 @@ impl App {
     }
 
     /// A left click at drawable pixel `p` (`clicks` 2: a double click): a
-    /// button does what its key does (none while the HUD is hidden: only H
-    /// brings it back), a double click elsewhere toggles fullscreen. False
-    /// to quit.
+    /// button does what its key does (none while the controls are away: the
+    /// click only brings them back), a double click elsewhere toggles
+    /// fullscreen. False to quit.
     pub fn click(&mut self, p: (f64, f64), clicks: u8) -> bool {
         self.mouse_moved(p);
-        if let Some(c) = self.hud_point(p.0, p.1).and_then(|(x, y)| Hud::hit(&self.buttons, x, y)).filter(|_| self.hud) {
-            return self.key(c);
+        if self.hud && self.fades[CONTROLS] > 0.5 {
+            if let Some(c) = hud::hit(&self.buttons, p.0, p.1) {
+                return self.key(c);
+            }
+            // between two buttons
+            if self.over_controls() {
+                return true;
+            }
         }
         if clicks == 2 {
             self.toggle_fullscreen();
@@ -739,14 +895,8 @@ impl App {
 
     /// Where the button for key `c` is (drawable pixels), for testing clicks.
     pub fn button_centre(&self, c: char) -> Option<(f64, f64)> {
-        let (_, dh) = self.screen();
-        let s = (dh / 540).max(1) as f64;
         let b = self.buttons.iter().find(|b| b.action == c)?;
-        Some((12.0 + s * (b.x0 + b.x1) as f64 / 2.0, 12.0 + s * (b.y0 + b.y1) as f64 / 2.0))
-    }
-
-    fn ss_label(&self) -> String {
-        format!("{}X{}", self.r.gpu.os, if self.supersample == 0 { " (AUTO)" } else { "" })
+        Some(((b.x0 + b.x1) as f64 / 2.0, (b.y0 + b.y1) as f64 / 2.0))
     }
 
     /// Handles the window's events; false to quit.
@@ -767,10 +917,8 @@ impl App {
                 }
                 sdl::SDL_MOUSEWHEEL => {
                     let y = ev.wheel_y();
-                    if y > 0 {
-                        self.speed = (self.speed + 1).min(SPEEDS.len() - 1);
-                    } else if y < 0 {
-                        self.speed = self.speed.saturating_sub(1);
+                    if y != 0 {
+                        self.key(if y > 0 { '+' } else { '-' });
                     }
                 }
                 sdl::SDL_KEYDOWN => {
@@ -780,18 +928,14 @@ impl App {
                     }
                     match k {
                         sdl::K_ESCAPE => return false,
-                        sdl::K_UP => {
-                            self.show.vote(1);
-                            self.save_flock();
-                        }
-                        sdl::K_DOWN => {
-                            self.show.vote(-1);
-                            self.save_flock();
-                        }
-                        sdl::K_LEFT => self.show.back(),
-                        sdl::K_RIGHT => self.show.skip(),
-                        sdl::K_KP_MINUS => self.speed = self.speed.saturating_sub(1),
-                        sdl::K_KP_PLUS => self.speed = (self.speed + 1).min(SPEEDS.len() - 1),
+                        // these always have a key() that goes on
+                        sdl::K_UP => _ = self.key('^'),
+                        sdl::K_DOWN => _ = self.key('_'),
+                        sdl::K_LEFT => _ = self.key('<'),
+                        sdl::K_RIGHT => _ = self.key('>'),
+                        sdl::K_KP_MINUS => _ = self.key('-'),
+                        sdl::K_KP_PLUS => _ = self.key('+'),
+                        sdl::K_TAB => _ = self.key('\t'),
                         sdl::K_F11 => self.toggle_fullscreen(),
                         // letters, digits and the rest arrive as their ASCII codes
                         k if (32..127).contains(&k) => {
@@ -861,7 +1005,7 @@ impl App {
     /// Z: starts the optimizer (or stops it).
     fn optimize(&mut self) {
         if self.opt.take().is_some() {
-            self.opt_note = Some(("OPTIMIZE STOPPED".into(), Instant::now()));
+            self.opt_note = Some(("Optimizing stopped".into(), Instant::now()));
             return;
         }
         let before = self.settings();
@@ -960,11 +1104,11 @@ impl App {
             }
             next += 1;
         }
-        let what = if o.kept.is_empty() { "NOTHING CHANGED".to_string() } else { o.kept.join(", ") };
+        let what = if o.kept.is_empty() { "nothing changed".to_string() } else { o.kept.join(", ") };
         let note = if o.fps_before >= target {
-            format!("OPTIMIZED: {:.0} FPS ({what})", o.fps_before)
+            format!("Optimized: {:.0} fps ({what})", o.fps_before)
         } else {
-            format!("OPTIMIZED AS FAR AS IT GOES: {:.0} FPS ({what})", o.fps_before)
+            format!("Optimized as far as it goes: {:.0} fps ({what})", o.fps_before)
         };
         println!("fleece: {}", note.to_lowercase());
         self.opt_note = Some((note, Instant::now()));
@@ -1067,6 +1211,14 @@ impl App {
 
     /// A key, in the window or from --keys: false to quit.
     pub fn key(&mut self, c: char) -> bool {
+        let go = self.act(c);
+        if go {
+            self.say(c);
+        }
+        go
+    }
+
+    fn act(&mut self, c: char) -> bool {
         let next = |v: u8, n: u8| (v + 1) % n;
         self.hud_dirty = true;
         match c {
@@ -1085,6 +1237,10 @@ impl App {
             'p' => self.paused = !self.paused,
             'b' => self.blur = !self.blur,
             'h' => self.hud = !self.hud,
+            '\t' => {
+                self.pinned = !self.pinned;
+                self.hud = true;
+            }
             'c' => {
                 if self.r.workers() > 0 {
                     self.r.use_cpu = !self.r.use_cpu || !self.r.use_gpu;
@@ -1119,6 +1275,7 @@ impl App {
             'd' => self.fx.drift = !self.fx.drift,
             'u' => self.fx.hue = !self.fx.hue,
             'w' => self.fx.wobble = !self.fx.wobble,
+            'i' => self.fx.backdrop = !self.fx.backdrop,
             '3' => self.fx.tilt = next(self.fx.tilt, 3),
             'a' => self.fx.audio = next(self.fx.audio, 4),
             'z' => self.optimize(),
@@ -1151,7 +1308,10 @@ impl App {
                 println!("recording to {path}");
                 self.rec = Some(r);
             }
-            Err(e) => eprintln!("fleece: cannot record: {e}"),
+            Err(e) => {
+                eprintln!("fleece: cannot record: {e}");
+                self.tell(format!("Cannot record: {e}"), 5.0);
+            }
         }
     }
 
@@ -1162,8 +1322,14 @@ impl App {
             r.sound_delay = self.sound_delay.unwrap_or(1.0 / self.fps.max(1.0) + ANALYSIS_LAG);
             let (path, frames, secs, fps) = (r.path.clone(), r.frames, r.seconds(), r.fps);
             match r.stop() {
-                Ok(()) => println!("recorded {path}: {secs:.1} s, {frames} frames at {fps} fps (credits in its metadata and {path}.credits.txt)"),
-                Err(e) => eprintln!("fleece: the recording failed: {e}"),
+                Ok(()) => {
+                    self.tell(format!("Recorded {secs:.0} s to {path}"), 5.0);
+                    println!("recorded {path}: {secs:.1} s, {frames} frames at {fps} fps (credits in its metadata and {path}.credits.txt)")
+                }
+                Err(e) => {
+                    eprintln!("fleece: the recording failed: {e}");
+                    self.tell(format!("The recording failed: {e}"), 5.0);
+                }
             }
         }
     }
@@ -1228,6 +1394,49 @@ impl App {
         let ok = std::fs::write(format!("{base}.png"), png::encode(self.rw, self.rh, &rgb)).is_ok()
             && std::fs::write(format!("{base}.flam3"), self.show.current(&self.look).to_flam3(self.rw, self.rh)).is_ok();
         println!("{} {base}.png / .flam3", if ok { "saved" } else { "could not save" });
+        self.tell(if ok { "Saved to Pictures/fleece".into() } else { format!("Could not save {base}.png") }, 3.0);
+    }
+}
+
+/// What a control does, for the tip over it.
+fn about(action: char) -> &'static str {
+    match action {
+        '<' => "the sheep before",
+        '>' => "the next sheep, morphing in",
+        '^' => "more sheep like this one",
+        '_' => "fewer sheep like this one",
+        'm' => "breeds a mutation of this sheep and morphs into it",
+        'p' => "holds the sheep still while its picture refines",
+        '-' => "turns the show slower",
+        '+' => "turns the show faster",
+        'r' => "records the show to ~/Videos, without the controls",
+        's' => "saves the picture and its genome to ~/Pictures/fleece",
+        'f' => "fills the screen, as a double click does",
+        '\t' => "keeps the controls up instead of fading them",
+        'h' => "puts the controls away until H is pressed again",
+        'q' => "saves the flock and closes",
+        'v' => "Electric Sheep's show as it was, or with fleece's effects",
+        'o' => "light spilling from the bright parts",
+        't' => "each frame blended with the ones before",
+        'l' => "brings dim and glaring sheep to an even brightness",
+        'd' => "a slow camera move",
+        'u' => "the palette's hues turning slowly",
+        'w' => "a little motion of its own for every sheep",
+        '3' => "the flame tilted back in perspective, then with depth of field",
+        'i' => "the picture carried on, out of focus, where black bars would be",
+        'n' => "music made up as it plays: off, then each genre",
+        'j' => "a second genre that drums for the first and lends it instruments",
+        'y' => "a new piece of the same music",
+        'a' => "the show moves to what the speakers play",
+        'e' => "Electric Sheep's own frame, scaled to the window",
+        '1' | '2' | '4' => "renders at this many lines, in the window's shape",
+        'x' => "finer buckets than pixels: smoother lines, slower",
+        'b' => "blurs along the motion within each frame",
+        'g' => "iterates on the graphics card",
+        'c' => "iterates on the processor's cores",
+        'k' => "writes the artists' credit into the picture of recordings",
+        'z' => "finds the settings that keep up with the display",
+        _ => "",
     }
 }
 
@@ -1240,36 +1449,11 @@ impl App {
 pub fn credit_parts(name: &str, nick: &str, nc: bool) -> Vec<String> {
     if name.contains("electricsheep.") {
         let lic = if nc { "CC BY-NC" } else { "CC BY" };
-        let by = if nick.is_empty() { String::new() } else { format!("  DESIGN BY {nick}") };
-        vec!["ARTWORK BY SCOTT DRAVES AND THE ELECTRIC SHEEP".into(), format!("ELECTRICSHEEP.ORG  {lic}{by}")]
+        let by = if nick.is_empty() { String::new() } else { format!("  ·  design by {nick}") };
+        vec!["Artwork by Scott Draves and the Electric Sheep".into(), format!("electricsheep.org  ·  {lic}{by}")]
     } else {
-        vec!["FRACTAL FLAMES: FLAM3 BY SCOTT DRAVES (GPL)".into(), "NEW SHEEP BRED BY FLEECE".into()]
+        vec!["Fractal flames: flam3 by Scott Draves (GPL)".into(), "New sheep bred by fleece".into()]
     }
-}
-
-pub fn credit(name: &str, nick: &str, nc: bool) -> String {
-    credit_parts(name, nick, nc).join("  ")
-}
-
-/// Word-wraps `text` to `max` characters a line (a word longer than a line is cut).
-fn wrap(text: &str, max: usize) -> Vec<String> {
-    let max = max.max(8);
-    let mut out = Vec::new();
-    let mut line = String::new();
-    for word in text.split(' ') {
-        let word: String = word.chars().take(max).collect();
-        if !line.is_empty() && line.len() + 1 + word.len() > max {
-            out.push(std::mem::take(&mut line));
-        }
-        if !line.is_empty() || word.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(&word);
-    }
-    if !line.trim().is_empty() {
-        out.push(line);
-    }
-    out
 }
 
 /// The credit burned into a video frame: the sheep's name (its generation and
@@ -1284,35 +1468,22 @@ fn stamp_credit(rgb: &mut [u8], w: usize, h: usize, name: &str, nick: &str, nc: 
     if fade <= 0.0 {
         return;
     }
-    let s = if h >= 1000 { 2 } else { 1 };
-    let max = (w.saturating_sub(24) / (6 * s)).max(8);
+    let u = (h as f32 / 900.0).max(0.8);
     let mut lines = Vec::new();
     if name.contains("electricsheep.") {
-        lines.extend(wrap(name, max));
+        lines.push(Line::new(15.0, true, name, hud::BRIGHT));
     }
-    for p in credit_parts(name, nick, nc) {
-        lines.extend(wrap(&p, max));
-    }
-    stamp(rgb, w, h, &lines, fade);
-}
-
-/// Draws `lines` on a dim panel at the bottom left of an RGB8 frame (twice
-/// the size from 1080 lines up).
-fn stamp(rgb: &mut [u8], w: usize, h: usize, lines: &[String], fade: f32) {
-    let hud = Hud::new(lines);
-    let s = if h >= 1000 { 2 } else { 1 };
-    let (x0, y0) = (8usize, h.saturating_sub(hud.h as usize * s + 8));
-    for y in 0..hud.h as usize * s {
-        for x in 0..hud.w as usize * s {
-            let (px, py) = (x0 + x, y0 + y);
-            if px >= w || py >= h {
-                continue;
-            }
-            let src = &hud.px[((y / s) * hud.w as usize + x / s) * 4..][..4];
-            let a = (src[3] as f32 * fade) as u32;
-            let d = &mut rgb[(py * w + px) * 3..][..3];
+    lines.extend(credit_parts(name, nick, nc).into_iter().map(|p| Line::new(12.5, false, p, hud::SOFT)));
+    let card = hud::text_card(&lines, u, w as f32 - 24.0 * u, None);
+    // at the bottom left
+    let m = (12.0 * u) as usize;
+    let (x0, y0) = (m, h.saturating_sub(card.h as usize + m));
+    for y in 0..(card.h as usize).min(h - y0) {
+        for x in 0..(card.w as usize).min(w.saturating_sub(x0)) {
+            let src = &card.px[(y * card.w as usize + x) * 4..][..4];
+            let d = &mut rgb[((y0 + y) * w + x0 + x) * 3..][..3];
             for k in 0..3 {
-                d[k] = ((src[k] as u32 * a + d[k] as u32 * (255 - a)) / 255) as u8;
+                d[k] = (src[k] as f32 * fade + d[k] as f32 * (1.0 - src[3] as f32 / 255.0 * fade)).round() as u8;
             }
         }
     }
@@ -1421,7 +1592,7 @@ pub fn headless(o: &Opts) {
                     s.cpu_iters as f64 / 1e6,
                     app.quality,
                     app.build_ms,
-                    app.hud_lines()[0]
+                    app.status_line()
                 );
             }
         }

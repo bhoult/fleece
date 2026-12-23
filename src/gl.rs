@@ -116,6 +116,7 @@ pub const GL_EXTENSIONS: GLenum = 0x1F03;
 pub const GL_NUM_EXTENSIONS: GLenum = 0x821D;
 pub const GL_COLOR_BUFFER_BIT: GLbitfield = 0x4000;
 pub const GL_BLEND: GLenum = 0x0BE2;
+pub const GL_ONE: GLenum = 1;
 pub const GL_SRC_ALPHA: GLenum = 0x0302;
 pub const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
 pub const GL_FRAMEBUFFER_SRGB: GLenum = 0x8DB9;

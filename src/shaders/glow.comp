@@ -5,17 +5,23 @@
 // level below (MODE 2); last the widest blur is added to the picture with a
 // screen blend (MODE 3), its light softly limited so that a bright region
 // keeps its detail instead of going white.
+//
+// The same steps blur the picture for the window's backdrop (MODE 1 down,
+// MODE 4 up), and MODE 5 brings the finished picture to eight bits a channel
+// for recordings and stills, dithered so that slow gradients don't band.
 
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(binding = 0) uniform sampler2D src;   // the level read (or the picture)
 layout(binding = 1) uniform sampler2D pic;   // the picture (MODE 3)
 layout(rgba16f, binding = 0) uniform image2D dst;
-layout(rgba8, binding = 1) uniform writeonly image2D outimg;
-uniform int u_mode;       // 0 first level, 1 down, 2 up, 3 composite
+layout(rgba16f, binding = 1) uniform writeonly image2D outimg;
+layout(rgba8, binding = 2) uniform writeonly image2D out8;
+uniform int u_mode;       // 0 first level, 1 down, 2 up, 3 composite, 4 up alone, 5 to 8 bits
 uniform ivec2 u_size;     // of what is written
 uniform vec2 u_texel;     // 1 / the size of what is read
 uniform float u_thresh;   // where glow starts (luma)
 uniform float u_strength;
+uniform float u_dither;   // MODE 5: 1 dithers
 uniform float u_cap;      // the most the glow adds (luma, softly)
 
 vec3 soft(vec3 c) {
@@ -32,21 +38,26 @@ void main() {
     if (p.x >= u_size.x || p.y >= u_size.y) return;
     vec2 uv = (vec2(p) + 0.5) / vec2(u_size);
     vec2 o = u_texel;
-    if (u_mode <= 1) {
+    if (u_mode == 5) {
+        float n = fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715))));
+        vec3 c = texelFetch(src, p, 0).rgb + u_dither * (n - 0.5) / 255.0;
+        imageStore(out8, p, vec4(clamp(c, 0.0, 1.0), 1.0));
+    } else if (u_mode <= 1) {
         // four bilinear taps: a 4 x 4 box of what is read
         vec3 c = texture(src, uv + vec2(-o.x, -o.y)).rgb + texture(src, uv + vec2(o.x, -o.y)).rgb
                + texture(src, uv + vec2(-o.x, o.y)).rgb + texture(src, uv + vec2(o.x, o.y)).rgb;
         c *= 0.25;
         if (u_mode == 0) c = soft(c);
         imageStore(dst, p, vec4(c, 1.0));
-    } else if (u_mode == 2) {
+    } else if (u_mode == 2 || u_mode == 4) {
         // a 3 x 3 tent of the smaller level, added to this one
         vec3 c = 4.0 * texture(src, uv).rgb
                + 2.0 * (texture(src, uv + vec2(o.x, 0)).rgb + texture(src, uv - vec2(o.x, 0)).rgb
                       + texture(src, uv + vec2(0, o.y)).rgb + texture(src, uv - vec2(0, o.y)).rgb)
                + texture(src, uv + o).rgb + texture(src, uv - o).rgb
                + texture(src, uv + vec2(o.x, -o.y)).rgb + texture(src, uv + vec2(-o.x, o.y)).rgb;
-        imageStore(dst, p, vec4(imageLoad(dst, p).rgb + c / 16.0, 1.0));
+        vec3 here = u_mode == 2 ? imageLoad(dst, p).rgb : vec3(0.0);
+        imageStore(dst, p, vec4(here + c / 16.0, 1.0));
     } else {
         vec3 b = texture(src, uv).rgb * u_strength;
         if (u_cap > 0.0) b /= 1.0 + dot(b, vec3(0.2126, 0.7152, 0.0722)) / u_cap;
