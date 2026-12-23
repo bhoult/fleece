@@ -3,7 +3,8 @@
 //! once (never on the audio thread), held read-only and played by the
 //! synthesiser's voices in place of their oscillators.
 //!
-//! The samples directory (`~/.local/share/fleece/samples`, or `--samples
+//! The samples directory (`~/.local/share/fleece/samples`, or musicbox's
+//! where that holds more of the band's instruments: `default_dir`; or `--samples
 //! DIR`; `tools/get-samples.sh` fills it) holds `MuseScore_General.sf2`,
 //! and `manifest.tsv` with the WAVs it lists under `multi/`. Genre code asks
 //! for an instrument by name when it builds a patch (`multi`, `gm`, `drum`)
@@ -20,7 +21,7 @@
 //! measured so that a sampled note sounds about as loud as the
 //! synthesiser's at the same patch gain and velocity.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -232,6 +233,58 @@ const FX: f64 = 4294967296.0;
 /// The fade a sample that runs out ends with (10 ms, samples).
 const END_FADE: f64 = 480.0;
 
+/// The SoundFont's recordings that hold a note on a loop of a few cycles of
+/// the wave (24 or fewer, after an attack of 30 ms or more: a synthesiser's
+/// wave loops from its first milliseconds, and is meant to hold still), and
+/// whether each is plucked or struck (it decays). Played over and over, so
+/// short a loop holds the sound still, as no instrument does: the note is
+/// kept alive (`Life`). Its pitch wanders by up to `DRIFT` cents, a new aim
+/// every `DRIFT_EVERY` seconds reached in about `DRIFT_GLIDE`; a plucked or
+/// struck one's highs die before its body, a low-pass falling from
+/// `LIFE_OPEN` (Hz: the attack as recorded) to `LIFE_FLOOR` harmonics over a
+/// time that shortens up the keyboard.
+const LIVELY: &[(&str, bool)] = &[
+    ("Nylon String Guitar", true),
+    ("Steel String Guitar", true),
+    ("12-String Guitar", true),
+    ("Jazz Guitar", true),
+    ("Clean Guitar", true),
+    ("Palm Muted Guitar", true),
+    ("Funk Guitar", true),
+    ("Mandolin", true),
+    ("Banjo", true),
+    ("Harp", true),
+    ("Acoustic Bass", true),
+    ("Fingered Bass", true),
+    ("Picked Bass", true),
+    ("Fretless Bass", true),
+    ("Slap Bass", true),
+    ("Tine Electric Piano", true),
+    ("Detuned Tine EP", true),
+    ("Harpsichord", true),
+    ("Clavinet", true),
+    ("Celesta", true),
+    ("Music Box", true),
+    ("Vibraphone", true),
+    ("Kalimba", true),
+    ("Overdrive Guitar", false),
+    ("Distortion Guitar", false),
+    ("Reed Organ", false),
+    ("Bandoneon", false),
+    ("Harmonica", false),
+    ("Clarinet", false),
+    ("Shenai", false),
+    ("Whistle", false),
+    ("Harmon Mute Trumpet", false),
+    ("Trombone", false),
+    ("Tuba", false),
+];
+const DRIFT: f32 = 3.0;
+const DRIFT_EVERY: f32 = 0.35;
+const DRIFT_GLIDE: f32 = 0.15;
+const LIFE_OPEN: f32 = 8000.0;
+const LIFE_FLOOR: f32 = 4.0;
+
 /// A sustained recording ("sus", "vib") at least `LOOP_MIN` seconds long
 /// loops `LOOP` (seconds from its onset) while the gate is open, the last
 /// `LOOP_XF` of each time round crossfaded into the start's: the manifest's
@@ -313,6 +366,8 @@ pub struct Bank {
     multis: Vec<(String, String, u16)>,
     gms: Vec<(String, u16)>,
     kits: Vec<(String, [u16; 128])>,
+    /// the instruments whose notes are kept alive (`LIVELY`), and whether each decays
+    lively: Vec<(u16, bool)>,
     /// what loading skipped, and why
     pub warnings: Vec<String>,
 }
@@ -327,7 +382,21 @@ impl Bank {
             multis: Vec::new(),
             gms: Vec::new(),
             kits: Vec::new(),
+            lively: Vec::new(),
             warnings: Vec::new(),
+        }
+    }
+
+    /// A preset named: `p` is `id` (and, one of `LIVELY`, its notes kept
+    /// alive: the SoundFont's, not a recording standing in for it, whose
+    /// zones have no SoundFont envelope, `GM_RECORDED`).
+    fn name_gm(&mut self, p: &str, id: u16) {
+        self.gms.push((p.to_string(), id));
+        let sf2 = self.insts.get(id as usize - 1).and_then(|i| self.zones.get(i.zones.start as usize));
+        if let Some(&(_, decays)) = LIVELY.iter().find(|x| x.0 == p)
+            && sf2.is_some_and(|z| z.hold_tc > -32768.0)
+        {
+            self.lively.push((id, decays));
         }
     }
 
@@ -341,6 +410,15 @@ impl Bank {
     #[allow(dead_code)] // the genres' hook
     pub fn gm(&self, preset: &str) -> Option<u16> {
         self.gms.iter().find(|g| g.0 == preset).map(|g| g.1)
+    }
+
+    /// Whether a recording stands in for the SoundFont's `preset`
+    /// (`GM_RECORDED`): what plays under its name has no SoundFont envelope.
+    pub fn stands_in(&self, preset: &str) -> bool {
+        self.gm(preset)
+            .and_then(|id| self.insts.get(id as usize - 1))
+            .and_then(|i| self.zones.get(i.zones.start as usize))
+            .is_some_and(|z| z.hold_tc <= -32768.0)
     }
 
     /// One key of a SoundFont kit (one of `GM_KITS`), General MIDI's
@@ -403,8 +481,14 @@ impl Bank {
 
     /// RMS over the first `secs` of `id` at `note`, its loudest layer.
     fn rms_over(&self, id: u16, note: f32, secs: f32) -> f32 {
+        self.rms_at(id, note, 1.0, secs)
+    }
+
+    /// RMS over the first `secs` of `id` at `note` and velocity `vel` (the
+    /// layer it picks, at that layer's own level).
+    fn rms_at(&self, id: u16, note: f32, vel: f32, secs: f32) -> f32 {
         let mut s = SAMPLER;
-        if !s.start(self, id, note, 1.0, i64::MAX, 0) {
+        if !s.start(self, id, note, vel, i64::MAX, 0) {
             return 0.0;
         }
         let pitch = s.key;
@@ -435,6 +519,170 @@ impl Bank {
             z.gr *= k;
         }
         true
+    }
+
+    /// The recordings in place of SoundFont presets and kit pieces
+    /// (`GM_RECORDED`; the recorded kit's pieces in `KITS_RECORDED` for
+    /// `KIT_KEYS`): each a copy of the recording, each velocity layer at
+    /// the level of what it stands in for at that velocity (the
+    /// recordings' layers are evened, the SoundFont's soft ones quieter),
+    /// a drum in its piece's choke class, so that a genre's parts keep the
+    /// balance and dynamics they were set at.
+    fn recorded(&mut self) {
+        self.stand_in(GM_RECORDED);
+        for &kit in KITS_RECORDED {
+            let Some(k) = self.kits.iter().position(|x| x.0 == kit) else { continue };
+            // the SoundFont's own kept, for a genre whose sound is built on it
+            if self.multis.iter().any(|m| m.0 == "kit") {
+                let own = (format!("{kit} (SoundFont)"), self.kits[k].1);
+                self.kits.push(own);
+            }
+            for &(key, art) in KIT_KEYS {
+                let (Some(rec), was) = (self.multi("kit", art), self.kits[k].1[key as usize]) else { continue };
+                if was == 0 {
+                    continue;
+                }
+                let g = self.layer_gains(was, rec, &[60.0], 0.5);
+                let excl = self.insts[was as usize - 1].zones.clone().next().map_or(0, |z| self.zones[z as usize].excl);
+                let id = self.copy_inst(rec, &g, excl);
+                self.kits[k].1[key as usize] = id;
+            }
+        }
+    }
+
+    /// Each preset in `table` (rows as `GM_RECORDED`'s) played by its
+    /// recording from here on, where both are loaded: a copy of the
+    /// recording, its layers at the preset's levels (note by note where
+    /// the row asks: `zone_gains`).
+    fn stand_in(&mut self, table: &[Standing]) {
+        for &(preset, inst, art, note, secs, by_note) in table {
+            let Some(rec) = self.multi(inst, art) else { continue };
+            let Some(gi) = self.gms.iter().position(|g| g.0 == preset) else { continue };
+            let was = self.gms[gi].1;
+            let notes = [note - 12.0, note - 6.0, note, note + 6.0, note + 12.0];
+            let g = self.layer_gains(was, rec, &notes, secs);
+            self.gms[gi].1 = if by_note {
+                let zg = self.zone_gains(was, rec, &g, secs);
+                self.copy_zones(rec, &zg, 0)
+            } else {
+                self.copy_inst(rec, &g, 0)
+            };
+        }
+    }
+
+    /// `layer_gains`, note by note: a gain for each of `rec`'s zones, that
+    /// makes its layer as loud as `was` at the zone's own root (at the
+    /// layer's middle velocity, over the first `secs`). The recordings are
+    /// evened from note to note and a SoundFont's preset is not (its muted
+    /// guitar 5 dB weaker above middle C), and a genre levels a part by one
+    /// note of it: followed note by note, the recording is as loud as the
+    /// preset wherever that note is. Each root's gain is the middle one of
+    /// its own and its neighbours' (a single hot or weak note of the
+    /// preset's is not copied); where the preset is silent, the layer's
+    /// (`layer`).
+    fn zone_gains(&self, was: u16, rec: u16, layer: &[f32], secs: f32) -> Vec<f32> {
+        let inst = &self.insts[rec as usize - 1];
+        let zr = inst.zones.clone();
+        let mut zg: Vec<Option<f32>> = vec![None; (zr.end - zr.start) as usize];
+        for li in 0..inst.layers {
+            let vs: Vec<usize> = (0..128).filter(|&v| inst.layer[v] as usize == li).collect();
+            let v = vs.get(vs.len() / 2).map_or(1.0, |&v| v as f32 / 127.0);
+            let of_layer = |c: &(usize, &Cell)| c.0 % inst.layers == li;
+            let zones = |c: &Cell| c.first as usize..c.first as usize + c.rr as usize * c.per as usize;
+            // the layer's roots, low to high, and each one's gain (dB)
+            let mut roots: Vec<i32> = inst
+                .cells
+                .iter()
+                .enumerate()
+                .filter(of_layer)
+                .flat_map(|(_, c)| zones(c))
+                .map(|p| self.zones[self.picks[p] as usize].root.round() as i32)
+                .collect();
+            roots.sort_unstable();
+            roots.dedup();
+            let own = 20.0 * layer.get(li).copied().unwrap_or(1.0).max(1e-6).log10();
+            let raw: Vec<f32> = roots
+                .iter()
+                .map(|&r| {
+                    let (a, b) = (self.rms_at(was, r as f32, v, secs), self.rms_at(rec, r as f32, v, secs));
+                    if a > 1e-6 && b > 1e-6 { 20.0 * (a / b).log10() } else { own }
+                })
+                .collect();
+            // (the lowest and the highest root, with one neighbour, keep their own)
+            let middle = |i: usize| {
+                let mut w: Vec<f32> = raw[i.saturating_sub(1)..(i + 2).min(raw.len())].to_vec();
+                w.sort_by(f32::total_cmp);
+                if w.len() == 3 { w[1] } else { raw[i] }
+            };
+            let gains: Vec<f32> = (0..raw.len()).map(|i| 10f32.powf(middle(i) / 20.0)).collect();
+            for (_, c) in inst.cells.iter().enumerate().filter(of_layer) {
+                for p in zones(c) {
+                    let z = self.picks[p] as usize;
+                    let at = roots.binary_search(&(self.zones[z].root.round() as i32)).unwrap_or(0);
+                    zg[z - zr.start as usize].get_or_insert(gains.get(at).copied().unwrap_or(1.0));
+                }
+            }
+        }
+        zg.into_iter().map(|g| g.unwrap_or(1.0)).collect()
+    }
+
+    /// How much louder each velocity layer of `rec` is to be to sound as
+    /// `was` does at that layer's middle velocity: their power over the
+    /// first `secs` of `notes`.
+    fn layer_gains(&self, was: u16, rec: u16, notes: &[f32], secs: f32) -> Vec<f32> {
+        let inst = &self.insts[rec as usize - 1];
+        (0..inst.layers)
+            .map(|li| {
+                let vs: Vec<usize> = (0..128).filter(|&v| inst.layer[v] as usize == li).collect();
+                let v = vs.get(vs.len() / 2).map_or(1.0, |&v| v as f32 / 127.0);
+                let pow = |id: u16| notes.iter().map(|&n| self.rms_at(id, n, v, secs).powi(2)).sum::<f32>();
+                let (a, b) = (pow(was), pow(rec));
+                if a > 1e-12 && b > 1e-12 { (a / b).sqrt() } else { 1.0 }
+            })
+            .collect()
+    }
+
+    /// A copy of the instrument `id` (its zones' recordings shared), each
+    /// velocity layer `g[layer]` times as loud (a zone in two layers, as
+    /// the first), in choke class `excl`. Its id.
+    fn copy_inst(&mut self, id: u16, g: &[f32], excl: u8) -> u16 {
+        let src = &self.insts[id as usize - 1];
+        let (zr, layers) = (src.zones.clone(), src.layers);
+        let mut zg: Vec<Option<f32>> = vec![None; (zr.end - zr.start) as usize];
+        for (i, c) in src.cells.iter().enumerate() {
+            for k in 0..c.rr as usize * c.per as usize {
+                let z = self.picks[c.first as usize + k] - zr.start;
+                zg[z as usize].get_or_insert(g.get(i % layers).copied().unwrap_or(1.0));
+            }
+        }
+        let zg: Vec<f32> = zg.into_iter().map(|g| g.unwrap_or(1.0)).collect();
+        self.copy_zones(id, &zg, excl)
+    }
+
+    /// A copy of the instrument `id` (its zones' recordings shared), each
+    /// of its zones `zg[zone]` times as loud, in choke class `excl`. Its id.
+    fn copy_zones(&mut self, id: u16, zg: &[f32], excl: u8) -> u16 {
+        let src = &self.insts[id as usize - 1];
+        let (zr, layer, layers, key, old) = (src.zones.clone(), src.layer, src.layers, src.key, src.cells.clone());
+        let base = self.zones.len() as u32;
+        let zones: Vec<Zone> = self.zones[zr.start as usize..zr.end as usize]
+            .iter()
+            .zip(zg)
+            .map(|(z, &g)| Zone { gl: z.gl * g, gr: z.gr * g, excl, ..*z })
+            .collect();
+        self.zones.extend(zones);
+        let mut cells = Vec::with_capacity(old.len());
+        for c in old {
+            let first = self.picks.len() as u32;
+            let n = c.rr as usize * c.per as usize;
+            for i in 0..n {
+                let p = self.picks[c.first as usize + i];
+                self.picks.push(p - zr.start + base);
+            }
+            cells.push(Cell { first, ..c });
+        }
+        self.insts.push(Inst { layer, layers, cells, key, auto: None, zones: base..self.zones.len() as u32 });
+        self.insts.len() as u16
     }
 
     /// Adds an instrument made of `zones`, each covering keys and
@@ -560,7 +808,26 @@ pub struct Sampler {
     pub loops: bool,
     /// a gain on the zones (an "auto" instrument's short articulation's)
     g: f32,
+    /// a short loop's note kept alive (`LIFE_PERIODS`)
+    life: Life,
 }
+
+/// What keeps a short loop's note alive: whether it is (and whether it
+/// decays, a pluck's or a strike's), its age (samples), the pitch's wander
+/// (semitones) and its aim, the dice, the low-pass's state (two poles, left
+/// and right).
+#[derive(Clone, Copy)]
+struct Life {
+    on: bool,
+    decays: bool,
+    age: u32,
+    drift: f32,
+    aim: f32,
+    dice: u32,
+    lp: [[f32; 2]; 2],
+}
+
+const LIFE: Life = Life { on: false, decays: false, age: 0, drift: 0.0, aim: 0.0, dice: 1, lp: [[0.0; 2]; 2] };
 
 pub const SAMPLER: Sampler = Sampler {
     n: 0,
@@ -576,6 +843,7 @@ pub const SAMPLER: Sampler = Sampler {
     excl: 0,
     loops: true,
     g: 1.0,
+    life: LIFE,
 };
 
 /// Frames `i` and `j` (mono or interleaved stereo) `fr` of the way between.
@@ -630,6 +898,13 @@ impl Sampler {
         self.excl = z0.excl;
         self.loops = true;
         self.g = g;
+        let lively = b.lively.iter().find(|x| x.0 == id).filter(|_| key.is_none());
+        self.life = Life {
+            on: lively.is_some(),
+            decays: lively.is_some_and(|x| x.1),
+            dice: (note.to_bits() ^ vel.to_bits().rotate_left(13) ^ rr.wrapping_mul(0x9e37_79b9)) | 1,
+            ..LIFE
+        };
         true
     }
 
@@ -640,6 +915,20 @@ impl Sampler {
     pub fn fill(&mut self, b: &Bank, pitch: f32, gate: bool, out: &mut [[f32; 2]]) -> bool {
         out.fill([0.0; 2]);
         let mut any = false;
+        let life = &mut self.life;
+        let pitch = if life.on {
+            let every = (DRIFT_EVERY * RATE) as u32;
+            if life.age % every < out.len() as u32 {
+                life.dice ^= life.dice << 13;
+                life.dice ^= life.dice >> 17;
+                life.dice ^= life.dice << 5;
+                life.aim = ((life.dice >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0 * DRIFT / 100.0;
+            }
+            life.drift += (life.aim - life.drift) * (1.0 - (-(out.len() as f32) / (DRIFT_GLIDE * RATE)).exp());
+            pitch + life.drift
+        } else {
+            pitch
+        };
         for k in 0..self.n as usize {
             if !self.live[k] {
                 continue;
@@ -737,6 +1026,25 @@ impl Sampler {
             self.pos[k] = pos;
             any |= self.live[k];
         }
+        let life = &mut self.life;
+        if life.on && life.decays {
+            // the highs dying first: two one-poles, their corner falling from
+            // open to a few harmonics (once a block)
+            let f0 = 440.0 * ((pitch - 69.0) / 12.0).exp2();
+            let tau = (0.5 * (220.0 / f0).sqrt()).clamp(0.08, 1.5) * RATE;
+            let floor = f0 * LIFE_FLOOR;
+            let fc = floor + (LIFE_OPEN - floor).max(0.0) * (-(life.age as f32) / tau).exp();
+            let a = 1.0 - (-std::f32::consts::TAU * fc.min(18000.0) / RATE).exp();
+            for o in out.iter_mut() {
+                let [p0, p1] = &mut life.lp;
+                for ((x, y0), y1) in o.iter().zip(p0.iter_mut()).zip(p1.iter_mut()) {
+                    *y0 += a * (x - *y0);
+                    *y1 += a * (*y0 - *y1);
+                }
+                *o = *p1;
+            }
+        }
+        life.age = life.age.saturating_add(out.len() as u32);
         if self.hold == 0 && self.env == self.sus {
             if self.env != 1.0 {
                 for o in out.iter_mut() {
@@ -1467,7 +1775,7 @@ fn load_sf2(b: &mut Bank, path: &Path, melodic: &[&str], kits: &[&str]) -> Resul
             };
             let id = b.add(zones, &covers, false, None);
             if b.normalise(id, mid, p) {
-                b.gms.push((p.clone(), id));
+                b.name_gm(p, id);
             }
         } else {
             // each key its own instrument
@@ -1536,11 +1844,71 @@ pub fn load(dir: &Path) -> Result<Bank, String> {
     if !any || b.insts.is_empty() {
         return Err(format!("nothing loaded from {} ({})", dir.display(), b.warnings.join("; ")));
     }
+    b.recorded();
     Ok(b)
 }
 
+/// SoundFont presets played by recordings when they are loaded: the
+/// preset, the recording (a multisampled instrument and articulation), the
+/// notes their levels are matched over (an octave either side of this),
+/// how long a note to match them over, and whether the levels are then
+/// matched note by note (`Bank::zone_gains`).
+///
+/// The electric basses (Karoryfer's); a clean electric guitar (for the
+/// SoundFont's clean guitar and its brighter funk guitar, each at its own
+/// levels) and the same one damped as it is played, a double bass plucked
+/// and an acoustic guitar (Karoryfer's too); a nylon-strung guitar and an
+/// electric guitar through an amplifier (FreePats'), the one for the
+/// distorted guitar and the overdriven, each at its own levels.
+///
+/// The windows: a strummed or picked note's first 0.4 s (most are shorter
+/// than a second, and the recordings speak harder than the SoundFont's:
+/// over a whole second they would come out quieter where it matters); the
+/// damped guitar's 0.15 s (ska's chop is 0.14 s long); an amplifier's
+/// held notes a second.
+type Standing = (&'static str, &'static str, &'static str, f32, f32, bool);
+const GM_RECORDED: &[Standing] = &[
+    ("Fingered Bass", "bass_finger", "pluck", 36.0, 1.0, false),
+    ("Picked Bass", "bass_pick", "pluck", 36.0, 1.0, false),
+    ("Clean Guitar", "guitar_clean", "pluck", 57.0, 0.4, true),
+    ("Funk Guitar", "guitar_clean", "pluck", 57.0, 0.4, true),
+    ("Palm Muted Guitar", "guitar_mute", "pluck", 52.0, 0.15, true),
+    ("Acoustic Bass", "bass_upright", "pluck", 36.0, 0.4, true),
+    ("Steel String Guitar", "guitar_steel", "pluck", 57.0, 0.4, true),
+    ("Nylon String Guitar", "guitar_nylon", "pluck", 60.0, 0.4, true),
+    ("Distortion Guitar", "guitar_dist", "pluck", 52.0, 1.0, true),
+    ("Overdrive Guitar", "guitar_dist", "pluck", 52.0, 1.0, true),
+];
+
+/// The SoundFont kits a recorded kit (the manifest's instrument "kit", a
+/// piece an articulation) plays in, and the piece for each General MIDI key.
+/// Each SoundFont kit is kept as "KIT (SoundFont)" as well (synthwave's
+/// 80s kick and gated snare).
+const KITS_RECORDED: &[&str] = &["Standard", "Room", "Power", "Jazz"];
+const KIT_KEYS: &[(u8, &str)] = &[
+    (35, "kick"),
+    (36, "kick"),
+    (37, "stick"),
+    (38, "snare"),
+    (40, "snare"),
+    (42, "hat"),
+    (44, "hat_pedal"),
+    (46, "hat_open"),
+    (41, "tom_floor"),
+    (43, "tom_lo"),
+    (45, "tom_mid"),
+    (47, "tom_mid"),
+    (48, "tom_hi"),
+    (50, "tom_hi"),
+    (49, "crash"),
+    (57, "crash"),
+    (51, "ride"),
+    (59, "ride"),
+    (53, "ride_bell"),
+];
+
 static BANK: OnceLock<Bank> = OnceLock::new();
-static CONFIG: OnceLock<(PathBuf, bool)> = OnceLock::new();
+static CONFIG: OnceLock<(Option<PathBuf>, bool)> = OnceLock::new();
 static LOAD: Once = Once::new();
 static SPAWNED: AtomicBool = AtomicBool::new(false);
 
@@ -1572,26 +1940,52 @@ pub fn gm(preset: &str) -> Option<u16> {
     bank()?.gm(preset)
 }
 
+/// `Bank::stands_in` of the installed bank.
+pub fn stands_in(preset: &str) -> bool {
+    bank().is_some_and(|b| b.stands_in(preset))
+}
+
 /// `Bank::drum` of the installed bank.
 #[allow(dead_code)] // the genres' hook
 pub fn drum(kit: &str, key: u8) -> Option<u16> {
     bank()?.drum(kit, key)
 }
 
-/// `--samples DIR` (None: `~/.local/share/fleece/samples`) and
+/// `--samples DIR` (None: `default_dir`) and
 /// `--no-samples`, before anything loads.
 pub fn configure(dir: Option<String>, off: bool) {
-    let dir = dir.map(PathBuf::from).unwrap_or_else(default_dir);
-    let _ = CONFIG.set((dir, off));
+    let _ = CONFIG.set((dir.map(PathBuf::from), off));
 }
 
-fn default_dir() -> PathBuf {
+/// The samples directory, and whether the samples are off.
+fn config() -> (&'static Path, bool) {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    let (dir, off) = CONFIG.get_or_init(|| (None, false));
+    (dir.as_deref().unwrap_or_else(|| DIR.get_or_init(default_dir)), *off)
+}
+
+/// `~/.local/share/fleece/samples`, or musicbox's directory beside it (the
+/// same bank, built by the same tools) when that one holds more: an older
+/// bank of fleece's own has none of the recorded band.
+pub fn default_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    Path::new(&home).join(".local/share/fleece/samples")
+    let share = Path::new(&home).join(".local/share");
+    fuller(share.join("fleece/samples"), share.join("musicbox/samples"))
 }
 
-fn config() -> &'static (PathBuf, bool) {
-    CONFIG.get_or_init(|| (default_dir(), false))
+/// `own`, or `other` when it holds the SoundFont and `own` does not, or as
+/// much and more of the recorded band.
+fn fuller(own: PathBuf, other: PathBuf) -> PathBuf {
+    if holds(&other) > holds(&own) { other } else { own }
+}
+
+/// Whether a samples directory has the SoundFont, and how many of the
+/// recorded band's instruments (`GM_RECORDED`'s and the kit) its manifest lists.
+fn holds(dir: &Path) -> (bool, usize) {
+    let text = std::fs::read_to_string(dir.join(MANIFEST)).unwrap_or_default();
+    let listed: HashSet<&str> = text.lines().filter_map(|l| l.split('\t').next()).collect();
+    let band: HashSet<&str> = GM_RECORDED.iter().map(|r| r.1).chain(["kit"]).collect();
+    (dir.join(SF2).is_file(), band.intersection(&listed).count())
 }
 
 /// Loads and installs the samples now (once; later calls wait for it):
@@ -1600,7 +1994,7 @@ fn config() -> &'static (PathBuf, bool) {
 pub fn load_now() -> bool {
     LOAD.call_once(|| {
         let (dir, off) = config();
-        if *off {
+        if off {
             return;
         }
         if !dir.is_dir() {
@@ -1615,8 +2009,9 @@ pub fn load_now() -> bool {
             Ok(b) => {
                 let (m, g, k) = b.counts();
                 eprintln!(
-                    "fleece: samples: {m} multisampled instruments, {g} presets, {k} kits ({:.0} MB) in {:.1} s{}",
+                    "fleece: samples: {m} multisampled instruments, {g} presets, {k} kits ({:.0} MB) from {} in {:.1} s{}",
                     b.bytes() as f64 / 1e6,
+                    dir.display(),
                     t0.elapsed().as_secs_f64(),
                     if b.warnings.is_empty() {
                         String::new()
@@ -1902,6 +2297,15 @@ pub mod testdata {
         put("multi/s81soft.wav", sine(48000, 1, hz(81.0), 1.0));
         put("multi/stac.wav", sine(48000, 1, hz(69.0), 0.2));
         put("multi/hit.wav", sine(48000, 1, hz(60.0), 1.0));
+        // stereo, its right channel a fifth up and half as loud
+        put(
+            "multi/wide.wav",
+            wav(44100, 2, 44100, |i, c| {
+                let f = if c == 0 { hz(69.0) } else { hz(76.0) };
+                let a = if c == 0 { 0.14 } else { 0.07 };
+                (a * (std::f64::consts::TAU * f * i as f64 / 44100.0).sin()) as f32
+            }),
+        );
         let m = "# a test\ninstrument\tarticulation\troot\tvel_lo\tvel_hi\trr\tgain_db\tfile\n\
                  sine\tsus\t57\t0\t127\t0\t0\tmulti/s57.wav\n\
                  sine\tsus\t69\t0\t127\t0\t0\tmulti/s69.wav\n\
@@ -1909,7 +2313,8 @@ pub mod testdata {
                  sine\tsus\t81\t64\t127\t1\t0\tmulti/s81b.wav\n\
                  sine\tsus\t81\t0\t63\t0\t-6\tmulti/s81soft.wav\n\
                  sine\tstac\t69\t0\t127\t0\t0\tmulti/stac.wav\n\
-                 hit\tone\t60\t0\t127\t0\t0\tmulti/hit.wav\n";
+                 hit\tone\t60\t0\t127\t0\t0\tmulti/hit.wav\n\
+                 wide\tsus\t69\t0\t127\t0\t0\tmulti/wide.wav\n";
         std::fs::write(d.join("manifest.tsv"), m).expect("manifest");
         d
     }
@@ -2175,5 +2580,133 @@ mod tests {
             assert!(b.drum("Standard", key).is_some(), "key {key}");
         }
         assert!(b.bytes() > 100_000);
+    }
+
+    #[test]
+    fn the_fuller_bank_is_found() {
+        let d = dir("fuller");
+        let bank = |name: &str, sf2: bool, insts: &[&str]| {
+            let p = d.join(name);
+            std::fs::create_dir_all(&p).expect("dir");
+            if sf2 {
+                std::fs::write(p.join(SF2), b"").expect("sf2");
+            }
+            let m: String = insts.iter().map(|i| format!("{i}\tpluck\t60\t0\t127\t0\t0\tx.wav\n")).collect();
+            std::fs::write(p.join(MANIFEST), format!("# a bank\n{m}")).expect("manifest");
+            p
+        };
+        let old = bank("old", true, &["violin", "horn"]);
+        let new = bank("new", true, &["violin", "kit", "bass_finger", "guitar_clean"]);
+        let bare = bank("bare", false, &["kit", "bass_finger", "guitar_clean", "guitar_mute"]);
+        let none = d.join("none");
+        assert_eq!(fuller(old.clone(), new.clone()), new, "the band's recordings");
+        assert_eq!(fuller(new.clone(), old.clone()), new);
+        assert_eq!(fuller(old.clone(), old.join("../old")), old, "fleece's own when they are alike");
+        assert_eq!(fuller(old.clone(), bare), old, "nothing without the SoundFont");
+        assert_eq!(fuller(none.clone(), old.clone()), old, "the only one there");
+        assert_eq!(fuller(none.clone(), d.join("no")), none, "neither: fleece's own");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_recordings_stand_in_for_presets_the_bank_loads() {
+        for (i, &(preset, inst, art, note, secs, _)) in GM_RECORDED.iter().enumerate() {
+            assert!(GM_PRESETS.contains(&preset), "{preset}: not a preset the bank loads");
+            assert!(!GM_RECORDED[..i].iter().any(|r| r.0 == preset), "{preset}: twice");
+            // (as the manifest names its instruments)
+            let named =
+                |x: &str| !x.is_empty() && x.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_');
+            assert!(named(inst) && named(art), "{preset}: {inst} {art}");
+            assert!((21.0..=96.0).contains(&note) && secs > 0.0 && secs <= 2.0, "{preset}: {note}, {secs} s");
+        }
+    }
+
+    #[test]
+    fn a_recording_stands_in_for_a_preset_at_its_level() {
+        let d = synthetic("standin");
+        std::fs::write(d.join(SF2), tiny_sf2()).expect("sf2");
+        let mut b = load(&d).expect("load");
+        let _ = std::fs::remove_dir_all(&d);
+        let (was, rec) = (b.gm("Trumpet").expect("the preset"), b.multi("sine", "sus").expect("the recording"));
+        let (zones, insts) = (b.zones.len(), b.insts.len());
+        assert!(!b.stands_in("Trumpet") && !b.stands_in("No Such Preset"));
+        // a preset or a recording that is not there: nothing changes
+        b.stand_in(&[
+            ("No Such Preset", "sine", "sus", 69.0, 0.5, false),
+            ("Trumpet", "sine", "no such", 69.0, 0.5, true),
+        ]);
+        assert_eq!((b.gm("Trumpet"), b.zones.len(), b.insts.len()), (Some(was), zones, insts));
+        b.stand_in(&[("Trumpet", "sine", "sus", 69.0, 0.5, false)]);
+        let now = b.gm("Trumpet").expect("still a preset by its name");
+        assert!(b.stands_in("Trumpet"));
+        assert!(now != was && now != rec, "a copy of the recording, the recording itself as it was");
+        assert_eq!(b.multi("sine", "sus"), Some(rec));
+        // each of the recording's layers as loud as the preset at that
+        // layer's middle velocity, over the notes they were matched on (the
+        // softer layer to the hundredth; the louder, whose lower notes'
+        // recordings are the softer one's too and keep its gain, within 1 dB)
+        let notes = [57.0, 63.0, 69.0, 75.0, 81.0];
+        let power = |b: &Bank, id: u16, v: f32| notes.iter().map(|&n| b.rms_at(id, n, v, 0.5).powi(2)).sum::<f32>();
+        for (v, within) in [(32.0 / 127.0, 0.1), (96.0 / 127.0, 1.0)] {
+            let db = 10.0 * (power(&b, now, v) / power(&b, was, v)).log10();
+            assert!(db.abs() < within, "velocity {v}: {db:+.2} dB from the preset's");
+        }
+        // it is the recording that plays: the manifest's own two takes of its top note
+        assert_eq!(
+            b.pick(now, 81.0, 1.0, 48000, 0).map(|p| p.0.len()),
+            b.pick(rec, 81.0, 1.0, 48000, 0).map(|p| p.0.len())
+        );
+        assert_ne!(
+            b.pick(now, 81.0, 1.0, 48000, 0).map(|p| p.0.to_vec()),
+            b.pick(now, 81.0, 1.0, 48000, 1).map(|p| p.0.to_vec()),
+            "its round robins kept"
+        );
+        // and no SoundFont envelope, so its notes are not `LIVELY`'s to keep alive
+        assert!(!b.lively.iter().any(|l| l.0 == now));
+    }
+
+    #[test]
+    fn a_recording_follows_a_presets_levels_note_by_note() {
+        // the recording (roots 57, 69 and 81) made uneven, as no preset is: one root's zones 12 dB up
+        let uneven = |name: &str, root: f32| {
+            let d = synthetic(name);
+            std::fs::write(d.join(SF2), tiny_sf2()).expect("sf2");
+            let mut b = load(&d).expect("load");
+            let _ = std::fs::remove_dir_all(&d);
+            let rec = b.multi("sine", "sus").expect("the recording");
+            let r = b.insts[rec as usize - 1].zones.clone();
+            for z in b.zones[r.start as usize..r.end as usize].iter_mut().filter(|z| z.root == root) {
+                z.gl *= 4.0;
+                z.gr *= 4.0;
+            }
+            b
+        };
+        let level = |b: &Bank, id: u16, n: f32| 20.0 * b.rms_at(id, n, 0.25, 0.5).max(1e-9).log10();
+        // its top root: one gain a layer leaves it as uneven as it was; a gain
+        // a root brings every root to the preset's level
+        let mut b = uneven("standin-top", 81.0);
+        let was = b.gm("Trumpet").expect("the preset");
+        b.stand_in(&[("Trumpet", "sine", "sus", 69.0, 0.5, false)]);
+        let flat = b.gm("Trumpet").expect("a preset");
+        let by =
+            |b: &Bank, id: u16| (level(b, id, 81.0) - level(b, was, 81.0)) - (level(b, id, 57.0) - level(b, was, 57.0));
+        assert!(by(&b, flat) > 5.0, "{:+.2} dB", by(&b, flat));
+        let mut b = uneven("standin-top2", 81.0);
+        let was = b.gm("Trumpet").expect("the preset");
+        b.stand_in(&[("Trumpet", "sine", "sus", 69.0, 0.5, true)]);
+        let now = b.gm("Trumpet").expect("a preset");
+        for n in [57.0, 69.0, 81.0] {
+            let db = level(&b, now, n) - level(&b, was, n);
+            assert!(db.abs() < 0.5, "note {n}: {db:+.2} dB from the preset's");
+        }
+        // a lone root between two others that agree: taken for a slip (the
+        // preset's or the recording's), and given its neighbours' gain
+        let mut b = uneven("standin-mid", 69.0);
+        let was = b.gm("Trumpet").expect("the preset");
+        b.stand_in(&[("Trumpet", "sine", "sus", 69.0, 0.5, true)]);
+        let now = b.gm("Trumpet").expect("a preset");
+        let db = level(&b, now, 69.0) - level(&b, was, 69.0);
+        assert!(db > 5.0, "the middle root: {db:+.2} dB from the preset's");
+        assert!((level(&b, now, 57.0) - level(&b, was, 57.0)).abs() < 0.5);
     }
 }
