@@ -1480,7 +1480,8 @@ impl Limiter {
         self.last[7] = [l, r];
         let x = &self.last;
         // (four samples late, of the 48 the gain has to come down in)
-        let mid = |c: usize| (0..4).map(|k| HALF[k] * (x[3 - k][c] + x[4 + k][c])).sum::<f32>().abs();
+        // (and 0.8 dB for what so short a sinc misses of the highest)
+        let mid = |c: usize| 1.1 * (0..4).map(|k| HALF[k] * (x[3 - k][c] + x[4 + k][c])).sum::<f32>().abs();
         let pk = l.abs().max(r.abs()).max(mid(0)).max(mid(1));
         let need = if pk > self.ceil { self.ceil / pk } else { 1.0 };
         while self.req.back().is_some_and(|&(_, v)| v >= need) {
