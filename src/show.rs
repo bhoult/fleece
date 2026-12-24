@@ -289,6 +289,11 @@ impl Show {
         true
     }
 
+    /// Whether the sheep has been on screen, no longer morphing, for a moment.
+    pub fn settled(&self) -> bool {
+        matches!(self.phase, Phase::Loop) && (self.loops_done > 0 || self.seg > 0.6)
+    }
+
     /// `n` sheep of the history around the one playing, oldest first, those
     /// before it as far as there are any: (place in it, id).
     pub fn around(&self, n: usize) -> Vec<(usize, u32)> {

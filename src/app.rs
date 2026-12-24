@@ -583,9 +583,7 @@ impl App {
             self.title_until = Instant::now() + Duration::from_secs_f32(TITLE_STAY);
             self.win.set_title(&format!("fleece: sheep {} ({})", self.show.cur.id, self.show.cur.genome.name));
         }
-        if self.frame % 30 == 20 {
-            self.take_thumb();
-        }
+        self.take_thumb();
         let cards = self.interface(dw, dh);
         // full screen hides the mouse pointer until the mouse moves
         let cursor = !self.win.is_fullscreen() || self.pointer_until.is_some_and(|t| Instant::now() < t);
@@ -819,7 +817,7 @@ impl App {
 
     /// The sheep shown lately, down the right side.
     fn lay_strip(&mut self, size: &str, u: f32, w: f32, m: f32) {
-        let top = m + 100.0 * u;
+        let top = m + 114.0 * u;
         let room = self.boxes[2].0[1] as f32 - top - m;
         let (_, th, gap) = hud::STRIP;
         let n = (((room / u - gap) / (th + gap)) as usize).min(6);
@@ -848,8 +846,7 @@ impl App {
     /// A small picture of the sheep on screen, once it has come up, for the strip.
     fn take_thumb(&mut self) {
         let id = self.show.cur.id;
-        let st = self.show.status();
-        if self.headless && !self.hud || st.edge.is_some() || !self.r.gpu.has_frame || self.thumbs.iter().any(|t| t.0 == id) {
+        if self.headless && !self.hud || !self.show.settled() || !self.r.gpu.has_frame || self.thumbs.iter().any(|t| t.0 == id) {
             return;
         }
         let rgb = self.r.gpu.read_rgb();
