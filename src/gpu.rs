@@ -177,7 +177,7 @@ struct Locs {
     mg_cpu: GLint,
     mg_decay: GLint,
     mg_size: GLint,
-    de: [GLint; 3],
+    de: [[GLint; 3]; 2],
     fi: [GLint; 12],
     gl: [GLint; 7],
     /// u_rect, u_mode, u_alpha, u_dither, u_out, u_pic
@@ -208,7 +208,8 @@ pub struct Gpu {
     pub compile_ms: f32,
     p_reset: GLuint,
     p_merge: GLuint,
-    p_de: GLuint,
+    /// flam3's, and v2's (de.comp)
+    p_de: [GLuint; 2],
     p_finish: GLuint,
     p_glow: GLuint,
     p_present: GLuint,
@@ -235,7 +236,8 @@ pub struct Gpu {
     out8: GLuint,
     /// the picture blurred wide for the window's backdrop: halves of halves
     blur_levels: Vec<(GLuint, u32, u32)>,
-    /// dither what is shown and read back (off: rounded, as flam3 does)
+    /// v2's picture: dither what is shown and read back (off: rounded, as
+    /// flam3 does), and no darker towards the edges
     pub dither: bool,
     /// glow strength (0: none)
     pub glow: f32,
@@ -319,7 +321,8 @@ impl Gpu {
         let p_iter = Gpu::iter_prog(&gl, &iter_src, None)?;
         let p_reset = gl.program("reset.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}{RESET}"))])?;
         let p_merge = gl.program("merge.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}{ext}{MERGE}"))])?;
-        let p_de = gl.program("de.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}#define DE_R {de_reach}\n{DE}"))])?;
+        let de = |v2: &str| gl.program("de.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}#define DE_R {de_reach}\n{v2}{DE}"))]);
+        let p_de = [de("")?, de("#define V2\n")?];
         let p_finish = gl.program("finish.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}{FINISH}"))])?;
         let p_glow = gl.program("glow.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}{GLOW}"))])?;
         let p_present = gl.program(
@@ -327,14 +330,14 @@ impl Gpu {
             &[(GL_VERTEX_SHADER, &format!("{hd}{PRESENT_VS}")), (GL_FRAGMENT_SHADER, &format!("{hd}{PRESENT_FS}"))],
         )?;
         let fi_names = [
-            "u_size", "u_bsize", "u_os", "u_fw", "u_filt", "u_gamma", "u_vib", "u_bg", "u_highlight", "u_lin", "u_exposure", "u_unused",
+            "u_size", "u_bsize", "u_os", "u_fw", "u_filt", "u_gamma", "u_vib", "u_bg", "u_highlight", "u_lin", "u_exposure", "u_mirror",
         ];
         let loc = Locs {
             rs_seed: gl.uniform(p_reset, "u_seed"),
             mg_cpu: gl.uniform(p_merge, "u_cpu"),
             mg_decay: gl.uniform(p_merge, "u_decay"),
             mg_size: gl.uniform(p_merge, "u_size"),
-            de: ["u_size", "u_k", "u_de"].map(|n| gl.uniform(p_de, n)),
+            de: p_de.map(|p| ["u_size", "u_k", "u_de"].map(|n| gl.uniform(p, n))),
             fi: fi_names.map(|n| gl.uniform(p_finish, n)),
             gl: ["u_mode", "u_size", "u_texel", "u_thresh", "u_strength", "u_cap", "u_dither"].map(|n| gl.uniform(p_glow, n)),
             pr: ["u_rect", "u_mode", "u_alpha", "u_dither", "u_out", "u_pic"].map(|n| gl.uniform(p_present, n)),
@@ -859,13 +862,14 @@ impl Gpu {
         let gl = &self.gl;
         let os = self.os as f32;
         unsafe {
-            gl.glUseProgram(self.p_de);
-            let l = &self.loc.de;
-            gl.glProgramUniform2i(self.p_de, l[0], self.bw as i32, self.bh as i32);
-            gl.glProgramUniform2f(self.p_de, l[1], t.brightness * 268.0 / 256.0, t.density);
+            let v2 = self.dither as usize;
+            let (p, l) = (self.p_de[v2], &self.loc.de[v2]);
+            gl.glUseProgram(p);
+            gl.glProgramUniform2i(p, l[0], self.bw as i32, self.bh as i32);
+            gl.glProgramUniform2f(p, l[1], t.brightness * 268.0 / 256.0, t.density);
             // flam3 scales the kernels by the supersampling; the gather reaches de_reach
             let cmax = if t.de_radius > 0.0 { (t.de_radius * os + 1.0).min(self.de_reach as f32 + 1.0) } else { 0.0 };
-            gl.glProgramUniform4f(self.p_de, l[2], cmax, t.de_min * os + 1.0, t.de_curve.max(0.01), 0.0);
+            gl.glProgramUniform4f(p, l[2], cmax, t.de_min * os + 1.0, t.de_curve.max(0.01), 0.0);
             gl.glBindTextureUnit(0, self.acc);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, self.knorm);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, self.tiles);
@@ -894,6 +898,7 @@ impl Gpu {
             gl.glProgramUniform1f(p, l[8], t.highlight);
             gl.glProgramUniform1f(p, l[9], t.gamma_threshold);
             gl.glProgramUniform1f(p, l[10], t.exposure);
+            gl.glProgramUniform1i(p, l[11], self.dither as i32);
             gl.glBindTextureUnit(0, self.dens);
             gl.glBindImageTexture(1, self.out, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA16F);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, self.counts);

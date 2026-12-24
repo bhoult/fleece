@@ -6,6 +6,9 @@
 //   shrinks with its hit count (cmax / (k + 1)^curve), done here as a gather
 //   over a shared-memory tile. The widths are in buckets: flam3 scales them
 //   by the supersampling (cmax = radius * ss + 1).
+// V2 (gpu.rs adds it for v2's picture) mirrors the histogram past its edges,
+// where flam3's picture darkens for want of what lies outside, and weighs the
+// kernels with fewer operations, which rounds the last bit differently.
 // The result (rgb * t, t) goes to finish.comp, which filters it down to
 // pixels and applies gamma.
 
@@ -25,7 +28,7 @@ uniform vec4 u_de;       // cmax (0 = off), cmin, curve, unused
 // how many tiles away that is
 #define TILES ((DE_R + 15) / 16)
 shared vec4 sv[T * T];
-shared float sh2[T * T]; // the kernels' widths squared (0: not lit)
+shared float sh[T * T]; // the kernels' widths (V2: squared; 0: not lit)
 shared uint smax;
 shared int shalo;
 
@@ -49,6 +52,10 @@ vec4 tone_value(vec4 a) {
 }
 
 vec4 sums(ivec2 p) {
+#ifdef V2
+    ivec2 e = u_size - 1;
+    p = clamp(e - abs(e - abs(p)), ivec2(0), e);
+#endif
     if (p.x < 0 || p.y < 0 || p.x >= u_size.x || p.y >= u_size.y) return vec4(0.0);
     return texelFetch(acc, p, 0);
 }
@@ -103,7 +110,11 @@ void main() {
             v /= knorm[min(int(h * 16.0 + 0.5), 1023)];
         }
         sv[i] = v;
-        sh2[i] = h * h;
+#ifdef V2
+        sh[i] = h * h;
+#else
+        sh[i] = h;
+#endif
         hmax = max(hmax, h);
     }
     // the widest kernel here bounds the gather (dense tiles reach little)
@@ -118,10 +129,19 @@ void main() {
         int row = (l.y + dy) * w + l.x;
         for (int dx = -reach; dx <= reach; dx++) {
             int i = row + dx;
-            float h2 = sh2[i];
             float d2 = float(dx * dx + dy * dy);
             // gauss(1.5 d / h) = e^(-2 (1.5 d / h)^2)
+#ifdef V2
+            // (d < h is all that the test below comes to)
+            float h2 = sh[i];
             if (d2 < h2) c += sv[i] * exp(-4.5 * d2 / h2);
+#else
+            float h = sh[i];
+            float hr = ceil(h) - 1.0;
+            if (h > 0.0 && d2 <= h * h && float(max(abs(dx), abs(dy))) <= hr) {
+                c += sv[i] * exp(-4.5 * d2 / (h * h));
+            }
+#endif
         }
     }
     imageStore(dens, p, c);
