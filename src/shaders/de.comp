@@ -18,7 +18,7 @@ layout(std430, binding = 7) readonly buffer Tiles { uint fewest[]; };
 
 uniform ivec2 u_size;    // buckets
 uniform vec2 u_k;        // k1 = brightness * 268 / 256, k2 = (ppu ss)^2 / samples
-uniform vec4 u_de;       // cmax (0 = off), cmin, curve, 1: widths from the hits round a bucket
+uniform vec4 u_de;       // cmax (0 = off), cmin, curve, unused
 
 // DE_R: the widest reach (from the shared memory there is)
 #define T (16 + 2 * DE_R)
@@ -53,14 +53,6 @@ vec4 sums(ivec2 p) {
     return texelFetch(acc, p, 0);
 }
 
-// the hits round bucket p, its own weighing a quarter (a 1 2 1 tent on each
-// axis, as four gathers)
-float hits_round(ivec2 p) {
-    vec2 s = 1.0 / vec2(u_size), at = vec2(p) * s;
-    return dot(textureGather(acc, at, 3) + textureGather(acc, at + vec2(s.x, 0.0), 3)
-             + textureGather(acc, at + vec2(0.0, s.y), 3) + textureGather(acc, at + s, 3), vec4(1.0 / 16.0));
-}
-
 // how far round this tile lit buckets' kernels can reach into it (-1: there
 // are none, and the tile is black)
 int halo() {
@@ -73,7 +65,7 @@ int halo() {
             uint few = fewest[q.y * n.x + q.x];
             if (few == 0xffffffffu) continue;
             // the fewest hits have the widest kernel (a little over, for rounding)
-            int r = min(int(ceil(kernel_width(uintBitsToFloat(few) * (u_de.w > 0.0 ? 0.25 : 1.0)) * 1.001)) - 1, DE_R);
+            int r = min(int(ceil(kernel_width(uintBitsToFloat(few)) * 1.001)) - 1, DE_R);
             int apart = max(abs(dx), abs(dy));
             if (apart == 0 || r > (apart - 1) * 16) far = max(far, r);
         }
@@ -103,12 +95,11 @@ void main() {
     ivec2 base = ivec2(gl_WorkGroupID.xy) * 16 - hl;
     float hmax = 0.0;
     for (int i = int(li); i < w * w; i += 256) {
-        ivec2 q = base + ivec2(i % w, i / w);
-        vec4 a = sums(q);
+        vec4 a = sums(base + ivec2(i % w, i / w));
         vec4 v = tone_value(a);
         float h = 0.0;
         if (v.w > 0.0) {
-            h = kernel_width(u_de.w > 0.0 ? hits_round(q) : a.w);
+            h = kernel_width(a.w);
             v /= knorm[min(int(h * 16.0 + 0.5), 1023)];
         }
         sv[i] = v;

@@ -202,9 +202,10 @@ impl Walk {
 }
 
 /// A histogram as merge.comp reads it: per bucket the low 16 bits of its r,
-/// g, b and count sums in one u64; then per bucket their carries, the same
-/// way; then per 16 x 16 tile whether it was touched, and whether anything in
-/// it carried (a u32 each), so that the GPU fetches little else over the bus.
+/// g, b and count sums in one u64; then per 16 x 16 tile whether it was
+/// touched, then whether anything in it carried (a u32 each); then per bucket
+/// the carries, laid out as the sums. The GPU copies all but the carries,
+/// which it reads only in tiles that have some.
 #[derive(Clone, Copy)]
 pub struct Hist {
     pub ptr: *mut u32,
@@ -213,9 +214,14 @@ pub struct Hist {
 }
 
 impl Hist {
+    /// The bytes before the carries.
+    pub fn sums(w: u32, h: u32) -> usize {
+        w as usize * h as usize * 8 + w.div_ceil(16) as usize * h.div_ceil(16) as usize * 8
+    }
+
     /// The bytes it takes.
     pub fn bytes(w: u32, h: u32) -> usize {
-        w as usize * h as usize * 16 + w.div_ceil(16) as usize * h.div_ceil(16) as usize * 8
+        Hist::sums(w, h) + w as usize * h as usize * 8
     }
 }
 unsafe impl Send for Hist {}
@@ -409,13 +415,36 @@ fn view<const P: u8>(t: &Table, x: F8, y: F8, z: F8, plot: M8, rng: &mut Rng8) -
     }
 }
 
+/// Adds a point of colour `col` (r, g, b a byte each) to a bucket's sums and,
+/// when one passes 16 bits (at the 257th point or later), to its carries; true
+/// if it did. Exact while no colour's sum passes 32 bits: 16.8 million points
+/// at full colour in one bucket in one frame. The add is a locked one, so no
+/// worker's point is lost.
+///
+/// # Safety
+/// Both pointers must be valid.
+#[inline(always)]
+unsafe fn add_point(sums: *const AtomicU64, carries: *const AtomicU64, col: u32) -> bool {
+    let col = col as u64;
+    let add = (col & 0xff) | (col & 0xff00) << 8 | (col & 0xff_0000) << 16 | 1 << 48;
+    let old = unsafe { (*sums).fetch_add(add, Relaxed) };
+    let new = old.wrapping_add(add);
+    // what went over into bits 16, 32, 48 and past the top
+    let carry = ((old ^ add ^ new) >> 16 & 0x1_0001_0001) | ((new < old) as u64) << 48;
+    if carry != 0 {
+        unsafe { (*carries).fetch_add(carry, Relaxed) };
+    }
+    carry != 0
+}
+
 /// `n` steps of the walkers in `wk` with table `t`, plotting into `h`.
 #[inline(never)]
 fn run<const P: u8>(t: &Table, wk: &mut [Walk; GROUPS], rng: &mut Rng8, h: Hist, n: usize) {
     let buckets = h.w as usize * h.h as usize;
     let tiles = h.w.div_ceil(16) as usize * h.h.div_ceil(16) as usize;
     let hist = h.ptr as *const AtomicU64;
-    let touched = unsafe { h.ptr.add(buckets * 4) } as *const AtomicU32;
+    let touched = unsafe { hist.add(buckets) } as *const AtomicU32;
+    let carries = unsafe { hist.add(buckets + tiles) };
     let (wf, hf) = (F8::splat(h.w as f32), F8::splat(h.h as f32));
     let cam = t.cam.map(F8::splat);
     for _ in 0..n {
@@ -452,19 +481,13 @@ fn run<const P: u8>(t: &Table, wk: &mut [Walk; GROUPS], rng: &mut Rng8, h: Hist,
                     Some(f) => f[ci[l] as usize],
                     None => t.pal[ci[l] as usize],
                 };
-                let (i, col) = (idx[l] as usize, col as u64);
-                let add = (col & 0xff) | (col & 0xff00) << 8 | (col & 0xff_0000) << 16 | 1 << 48;
+                let i = idx[l] as usize;
                 unsafe {
                     let t = &*touched.add(tile[l] as usize);
                     if t.load(Relaxed) == 0 {
                         t.store(1, Relaxed);
                     }
-                    let old = (*hist.add(i)).fetch_add(add, Relaxed);
-                    let new = old.wrapping_add(add);
-                    // the carries out of bits 15, 31, 47 and 63 (once in 257 points or more)
-                    let carry = ((old ^ add ^ new) >> 16 & 0x1_0001_0001) | ((new < old) as u64) << 48;
-                    if carry != 0 {
-                        (*hist.add(buckets + i)).fetch_add(carry, Relaxed);
+                    if add_point(hist.add(i), carries.add(i), col) {
                         (*touched.add(tiles + tile[l] as usize)).store(1, Relaxed);
                     }
                 }
@@ -686,6 +709,43 @@ fn points<const P: u8>(t: &Table, n: usize, seed: u32, out: &mut Vec<[f32; 3]>) 
             let l = bits.trailing_zeros() as usize;
             bits &= bits - 1;
             out.push([xs[l], ys[l], cs[l]]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What merge.comp's `exact` makes of a bucket.
+    fn exact(l: u64, h: u64) -> [u32; 4] {
+        let at = |v: u64, i: u32| (v >> (16 * i)) as u32 & 0xffff;
+        let mut v = [0; 4];
+        for i in 0..4 {
+            let below = if i == 0 { 0 } else { at(h, i - 1) };
+            v[i as usize] = at(l, i).wrapping_add(at(h, i) << 16).wrapping_sub(below);
+        }
+        v
+    }
+
+    /// A bucket's packed sums stay exact far past 16 bits, up to where a
+    /// colour's sum passes 32.
+    #[test]
+    fn packed_sums() {
+        for cols in [[0xffffff, 0xffffff], [0xff00ff, 0x010203], [0x000000, 0x80ff01]] {
+            let (l, h) = (AtomicU64::new(0), AtomicU64::new(0));
+            let mut want = [0u32; 4];
+            for n in 0..16_800_000 {
+                let c = cols[n & 1];
+                unsafe { add_point(&l, &h, c) };
+                for (w, v) in want.iter_mut().zip([c & 255, c >> 8 & 255, c >> 16, 1]) {
+                    *w += v;
+                }
+                if n % 99_991 == 0 {
+                    assert_eq!(exact(l.load(Relaxed), h.load(Relaxed)), want, "after {n}");
+                }
+            }
+            assert_eq!(exact(l.load(Relaxed), h.load(Relaxed)), want);
         }
     }
 }

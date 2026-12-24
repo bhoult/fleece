@@ -219,6 +219,8 @@ pub struct Gpu {
     hist: GLuint,
     cpu: [GLuint; 2],
     cpu_ptr: [*mut u32; 2],
+    /// the CPU histogram's sums copied to video memory
+    cpu_got: GLuint,
     fence: [GLsync; 2],
     acc: GLuint,
     /// the fewest hits of a lit bucket per 16 x 16 tile of acc
@@ -365,6 +367,7 @@ impl Gpu {
             hist: 0,
             cpu: [0; 2],
             cpu_ptr: [std::ptr::null_mut(); 2],
+            cpu_got: 0,
             fence: [std::ptr::null(); 2],
             acc: 0,
             tiles: 0,
@@ -593,6 +596,8 @@ impl Gpu {
             gl.glNamedBufferStorage(self.tiles, t, std::ptr::null(), 0);
             let flags = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
             let cn = crate::cpu::Hist::bytes(bw, bh) as isize;
+            gl.glCreateBuffers(1, &mut self.cpu_got);
+            gl.glNamedBufferStorage(self.cpu_got, crate::cpu::Hist::sums(bw, bh) as isize, std::ptr::null(), 0);
             gl.glCreateBuffers(2, self.cpu.as_mut_ptr());
             for i in 0..2 {
                 gl.glNamedBufferStorage(self.cpu[i], cn, std::ptr::null(), flags | GL_CLIENT_STORAGE_BIT);
@@ -657,6 +662,7 @@ impl Gpu {
             if self.hist != 0 {
                 gl.glDeleteBuffers(1, &self.hist);
                 gl.glDeleteBuffers(1, &self.tiles);
+                gl.glDeleteBuffers(1, &self.cpu_got);
                 gl.glDeleteBuffers(2, self.cpu.as_ptr());
                 for t in [self.acc, self.dens, self.out, self.glowed, self.out8] {
                     gl.glDeleteTextures(1, &t);
@@ -816,7 +822,13 @@ impl Gpu {
         self.stamp_start();
         let gl = &self.gl;
         unsafe {
+            if let Some(i) = cpu {
+                // read by the shader, each bucket would be a request of its
+                // own over the bus: several times slower than one copy
+                gl.glCopyNamedBufferSubData(self.cpu[i], self.cpu_got, 0, 0, crate::cpu::Hist::sums(self.bw, self.bh) as isize);
+            }
             gl.glUseProgram(self.p_merge);
+            gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 8, self.cpu_got);
             gl.glProgramUniform1i(self.p_merge, self.loc.mg_cpu, cpu.is_some() as i32);
             gl.glProgramUniform1f(self.p_merge, self.loc.mg_decay, decay);
             gl.glProgramUniform2i(self.p_merge, self.loc.mg_size, self.bw as i32, self.bh as i32);
@@ -851,7 +863,7 @@ impl Gpu {
             gl.glProgramUniform2f(self.p_de, l[1], t.brightness * 268.0 / 256.0, t.density);
             // flam3 scales the kernels by the supersampling; the gather reaches de_reach
             let cmax = if t.de_radius > 0.0 { (t.de_radius * os + 1.0).min(self.de_reach as f32 + 1.0) } else { 0.0 };
-            gl.glProgramUniform4f(self.p_de, l[2], cmax, t.de_min * os + 1.0, t.de_curve.max(0.01), std::env::var_os("FLEECE_DEX").is_some() as i32 as f32);
+            gl.glProgramUniform4f(self.p_de, l[2], cmax, t.de_min * os + 1.0, t.de_curve.max(0.01), 0.0);
             gl.glBindTextureUnit(0, self.acc);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, self.knorm);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, self.tiles);

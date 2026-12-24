@@ -8,9 +8,11 @@ layout(std430, binding = 3) readonly buffer Hist { uvec2 hist[]; };
 #else
 layout(std430, binding = 3) readonly buffer Hist { uvec4 hist[]; };
 #endif
-// the CPU's, in system memory: the same two words a bucket, then per tile
-// whether it was touched, then per tile whether anything in it carried
+// the CPU's, in system memory: a bucket's sums as above, then per tile
+// whether it was touched and whether anything in it carried (a uint each),
+// then the buckets' carries; and all but the carries copied to video memory
 layout(std430, binding = 4) buffer Cpu { uvec2 cpu[]; };
+layout(std430, binding = 8) readonly buffer Got { uvec2 got[]; };
 layout(rgba32f, binding = 0) uniform image2D acc;
 uniform int u_cpu;
 uniform float u_decay;
@@ -39,12 +41,12 @@ float bucket(ivec2 p) {
     vec4 v = vec4(hist[i]);
 #endif
     if (scpu.x != 0u) {
-        // the workers' next histogram is this one: read and cleared only
-        // where they wrote (the bus is slow)
-        uvec2 l = cpu[i], h = uvec2(0u);
+        // the workers' next histogram is this one: cleared where they wrote
+        // (the bus is slow)
+        uvec2 l = got[i], h = uvec2(0u);
         if (l != uvec2(0u)) cpu[i] = uvec2(0u);
         if (scpu.y != 0u) {
-            uint j = uint(u_size.x * u_size.y) + i;
+            uint j = uint(u_size.x * u_size.y) + gl_NumWorkGroups.x * gl_NumWorkGroups.y + i;
             h = cpu[j];
             if (h != uvec2(0u)) cpu[j] = uvec2(0u);
         }
@@ -62,8 +64,8 @@ void main() {
         if (u_cpu != 0) {
             uint n = gl_NumWorkGroups.x * gl_NumWorkGroups.y, t = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
             // (two u32 to an element)
-            uint a = 2u * 2u * uint(u_size.x * u_size.y) + t, b = a + n;
-            scpu = uvec2(cpu[a / 2u][a & 1u], cpu[b / 2u][b & 1u]);
+            uint a = 2u * uint(u_size.x * u_size.y) + t, b = a + n;
+            scpu = uvec2(got[a / 2u][a & 1u], got[b / 2u][b & 1u]);
             if (scpu.x != 0u) cpu[a / 2u][a & 1u] = 0u;
             if (scpu.y != 0u) cpu[b / 2u][b & 1u] = 0u;
         }
