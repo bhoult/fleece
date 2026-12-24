@@ -640,9 +640,13 @@ mod tests {
         assert!(!said.contains("but"), "{said}");
         let o = Command::new("ffmpeg").args(["-v", "error", "-i", &path, "-f", "s16le", "-ac", "1", "-ar", "8000", "-af", "aresample=async=1:first_pts=0", "-"]).output().unwrap();
         let pcm: Vec<i32> = o.stdout.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as i32).collect();
-        let loud = |at: f64| pcm[(at * 8000.0) as usize..][..400].iter().map(|v| v.abs()).max().unwrap() > 3000;
-        let on: Vec<bool> = [0.02, 0.15, 0.98, 1.2, 1.95, 2.15, 2.9].iter().map(|&t| loud(t)).collect();
-        assert_eq!(on, [false, true, true, false, false, true, true]);
+        // each tone from where it was heard, to within 10 ms
+        let near = |i: usize, to: f64| (i as f64 / 8000.0 - to - OWN_LATENCY).abs() < 0.01;
+        let loud = |v: &i32| v.abs() > 3000;
+        let gap = 12000; // 1.5 s: in the silence
+        let (first, end) = (pcm.iter().position(loud).unwrap(), pcm[..gap].iter().rposition(loud).unwrap());
+        let next = gap + pcm[gap..].iter().position(loud).unwrap();
+        assert!(near(first, 0.0) && near(end, 1.0) && near(next, 2.0), "{first} {end} {next}");
         let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
     }
 
