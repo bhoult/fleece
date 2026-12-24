@@ -182,6 +182,13 @@ pub fn settings_path() -> String {
     flock_path().replace("flock.flam3", "settings.txt")
 }
 
+/// A window's "WxH", if it is one to open.
+fn window_size(s: &str) -> Option<(u32, u32)> {
+    let (w, h) = s.split_once('x')?;
+    let (w, h) = (w.parse().ok()?, h.parse().ok()?);
+    ((320..=16384).contains(&w) && (240..=16384).contains(&h)).then_some((w, h))
+}
+
 /// The settings file's lines (`--flag value`) that are what the window
 /// writes; anything else is left out rather than refused.
 fn sane_settings(text: &str) -> Vec<String> {
@@ -193,6 +200,7 @@ fn sane_settings(text: &str) -> Vec<String> {
             "--glow" => number(3),
             "--trails" | "--tilt" => number(2),
             "--volume" => number(100),
+            "--window" => window_size(v).is_some(),
             "--load-level" => matches!(v, "full" | "half" | "light"),
             "--levels" | "--drift" | "--hue" | "--wobble" | "--backdrop" | "--stay" => matches!(v, "on" | "off"),
             _ => false,
@@ -254,6 +262,7 @@ fn parse_args(args: Vec<String>) -> Opts {
     let mut seconds: Option<f64> = None;
     // the render size: Electric Sheep's unless a size or scale says otherwise
     let mut render: Option<Option<(u32, u32)>> = None;
+    let mut window: Option<(u32, u32)> = None;
     let mut quality_given = false;
     let mut i = 0;
     // a size asked for is rendered at that size; otherwise at most 1080 lines
@@ -349,6 +358,12 @@ fn parse_args(args: Vec<String>) -> Opts {
                     Some("light") => 2,
                     _ => usage(),
                 };
+            }
+            // the window as it was left (the picture stays Electric Sheep's
+            // size in it, unlike with a plain WxH)
+            "--window" => {
+                i += 1;
+                window = Some(args.get(i).and_then(|s| window_size(s)).unwrap_or_else(|| usage()));
             }
             "--stay" => {
                 i += 1;
@@ -544,6 +559,10 @@ fn parse_args(args: Vec<String>) -> Opts {
         // a window of the picture's shape
         o.h = 720;
         o.w = (720.0 * rw as f32 / rh as f32).round() as u32;
+        // or as it was left, unless a size is asked for
+        if let (Some(size), None, Mode::Window) = (window, render, o.mode) {
+            (o.w, o.h) = size;
+        }
     }
     if quality_given && matches!(o.mode, Mode::Window | Mode::Frames) {
         o.live_quality = Some(o.quality.max(1.0));
@@ -1202,6 +1221,14 @@ mod tests {
         let o = parse_args(args.iter().map(|s| s.to_string()).chain(["--glow".to_string(), "1".to_string()]).collect());
         // what is given wins over what was saved
         assert_eq!((o.fx.glow, o.fx.drift, o.load_level), (1, false, 2));
+        // the window's size as it was left, and not over one asked for
+        let sized = |v: &[&str]| {
+            let o = parse_args(sane_settings("--window 1000x700\n--window 9x9").into_iter().chain(v.iter().map(|s| s.to_string())).collect());
+            (o.w, o.h, o.render)
+        };
+        assert_eq!(sized(&[]), (1000, 700, Some(ES_SIZE)));
+        assert_eq!(sized(&["1080p"]), (1920, 1080, None));
+        assert_eq!(sized(&["--es-hd"]), (1280, 720, Some(ES_HD_SIZE)));
         // the artist's credit is never left out by what an earlier run did
         assert!(sane_settings("--credit off").is_empty());
         assert!((o.volume - 0.4).abs() < 1e-6 && o.mode == Mode::Window);

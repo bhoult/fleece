@@ -103,6 +103,7 @@ unsafe extern "C" {
     fn SDL_CreateWindow(title: *const c_char, x: c_int, y: c_int, w: c_int, h: c_int, flags: u32) -> *mut c_void;
     fn SDL_DestroyWindow(win: *mut c_void);
     fn SDL_SetWindowFullscreen(win: *mut c_void, flags: u32) -> c_int;
+    fn SDL_HideWindow(win: *mut c_void);
     fn SDL_SetWindowTitle(win: *mut c_void, title: *const c_char);
     fn SDL_GL_CreateContext(win: *mut c_void) -> *mut c_void;
     fn SDL_GL_DeleteContext(ctx: *mut c_void);
@@ -322,12 +323,20 @@ impl Window {
         unsafe { SDL_SetWindowTitle(self.win, t.as_ptr()) }
     }
 
-    pub fn toggle_fullscreen(&mut self) {
-        self.fullscreen = !self.fullscreen;
-        unsafe {
-            SDL_SetWindowFullscreen(self.win, if self.fullscreen { SDL_WINDOW_FULLSCREEN_DESKTOP } else { 0 });
-            SDL_ShowCursor(if self.fullscreen { 0 } else { 1 });
+    /// Into fullscreen or out of it; false (and nothing changed) if the
+    /// display won't.
+    pub fn toggle_fullscreen(&mut self) -> bool {
+        let to = !self.fullscreen;
+        let ok = unsafe { SDL_SetWindowFullscreen(self.win, if to { SDL_WINDOW_FULLSCREEN_DESKTOP } else { 0 }) } == 0;
+        if ok {
+            self.fullscreen = to;
+            self.show_cursor(!to);
         }
+        ok
+    }
+
+    pub fn hide(&self) {
+        unsafe { SDL_HideWindow(self.win) }
     }
 
     pub fn poll(&self) -> Option<Event> {

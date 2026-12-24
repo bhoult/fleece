@@ -5,6 +5,10 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread::JoinHandle;
+use std::time::Instant;
 
 pub enum Sink {
     Raw(BufWriter<std::io::Stdout>),
@@ -16,13 +20,15 @@ impl Sink {
     /// Opens `path` for `w` x `h` frames at `fps`.
     /// `preset`: x264's speed / size trade ("slow" for --video, faster for
     /// recording the live show).
+    /// `live`: a recording, written so that an MP4 cut off anywhere (a crash, a
+    /// full disk) still plays; finishing it makes it an ordinary one.
     /// `audio`: a soundtrack to put in the file with the frames (ffmpeg only),
     /// through ffmpeg's audio filter `afilter` if given (its fades).
-    pub fn open(path: &str, w: u32, h: u32, fps: f64, crf: u32, preset: &str, audio: Option<&str>, afilter: Option<&str>) -> Result<Sink, String> {
+    pub fn open(path: &str, w: u32, h: u32, fps: f64, crf: u32, preset: &str, live: bool, audio: Option<&str>, afilter: Option<&str>) -> Result<Sink, String> {
         if path == "-" {
             return Ok(Sink::Raw(BufWriter::with_capacity(1 << 22, std::io::stdout())));
         }
-        let ext = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let ext = extension(path);
         if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
@@ -58,7 +64,12 @@ impl Sink {
             _ => {
                 args.extend(["-c:v", "libx264", "-preset", preset, "-crf", &crf.to_string(), "-pix_fmt", "yuv420p"].map(String::from));
                 if ext == "mp4" || ext == "mov" || ext == "m4v" {
-                    args.extend(["-movflags", "+faststart"].map(String::from));
+                    let how = if live { "+frag_keyframe+empty_moov" } else { "+faststart" };
+                    args.extend(["-movflags", how].map(String::from));
+                    if live {
+                        // a fragment a second: what a cut may cost
+                        args.extend(["-g".into(), format!("{:.0}", fps.max(1.0))]);
+                    }
                 }
             }
         }
@@ -193,6 +204,16 @@ impl Credits {
         if path == "-" || self.sheep.is_empty() {
             return Ok(());
         }
+        self.write_text(path)?;
+        let ext = extension(path);
+        if ext == "y4m" || ext == "gif" {
+            return Ok(());
+        }
+        remux(path, None, &self.tags()).map_err(|e| format!("{e} (the credits are in the .credits.txt)"))
+    }
+
+    /// `<video>.credits.txt`.
+    fn write_text(&self, path: &str) -> Result<(), String> {
         let mut txt = String::new();
         if self.es() {
             txt += "Artwork by Scott Draves and the Electric Sheep - electricsheep.org\n";
@@ -204,49 +225,79 @@ impl Credits {
             txt += &format!("  {l}\n");
         }
         txt += "\nRendered by fleece (GPL v3), using the flam3 algorithms by Scott Draves.\n";
-        std::fs::write(format!("{path}.credits.txt"), txt).map_err(|e| format!("{path}.credits.txt: {e}"))?;
-        let ext = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if ext == "y4m" || ext == "gif" {
-            return Ok(());
-        }
-        let tmp = format!("{path}.tagging.{ext}");
-        let mut args: Vec<String> = ["-loglevel", "error", "-y", "-i", path, "-map", "0", "-c", "copy"].map(String::from).to_vec();
-        if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
-            args.extend(["-movflags", "+faststart"].map(String::from));
-        }
+        std::fs::write(format!("{path}.credits.txt"), txt).map_err(|e| format!("{path}.credits.txt: {e}"))
+    }
+
+    /// ffmpeg's arguments for the file's metadata.
+    fn tags(&self) -> Vec<String> {
         let title = if self.es() { "Electric Sheep, rendered live by fleece" } else { "fleece" };
-        for (k, v) in [
+        [
             ("title", title.to_string()),
             ("artist", self.artist()),
             ("comment", self.comment()),
             ("description", self.comment()),
             ("copyright", if self.es() { "Electric Sheep artwork under Creative Commons; see comment".to_string() } else { String::new() }),
-        ] {
-            if !v.is_empty() {
-                args.extend(["-metadata".to_string(), format!("{k}={v}")]);
-            }
-        }
-        args.push(tmp.clone());
-        let st = Command::new("ffmpeg").args(&args).stdin(Stdio::null()).status().map_err(|e| format!("ffmpeg: {e}"))?;
-        if !st.success() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err("ffmpeg could not tag the file (the credits are in the .credits.txt)".into());
-        }
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+        ]
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        .flat_map(|(k, v)| ["-metadata".to_string(), format!("{k}={v}")])
+        .collect()
     }
 }
 
-/// Recording the live show. Every frame goes to the file: the show steps
-/// exactly one frame of time per frame while recording, and a busy encoder
-/// makes the display wait rather than lose frames.
+fn extension(path: &str) -> String {
+    std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// Sound to go into a finished video: a file of raw 16-bit stereo, its rate,
+/// and the second of the video it starts at.
+struct Raw<'a> {
+    path: &'a str,
+    rate: u32,
+    at: f64,
+}
+
+/// Writes the video at `path` again with `tags` and `sound`, its picture as it
+/// is (no re-encode). The file is only replaced by a whole one.
+fn remux(path: &str, sound: Option<&Raw>, tags: &[String]) -> Result<(), String> {
+    let ext = extension(path);
+    let tmp = format!("{path}.finishing.{ext}");
+    let mut args: Vec<String> = ["-loglevel", "error", "-y", "-i", path].map(String::from).to_vec();
+    match sound {
+        Some(s) => {
+            args.extend(["-itsoffset".into(), format!("{:.4}", s.at), "-f".into(), "s16le".into(), "-ar".into(), s.rate.to_string()]);
+            args.extend(["-ac", "2", "-i", s.path, "-map", "0:v", "-map", "1:a", "-c:v", "copy"].map(String::from));
+            args.extend(if ext == "webm" { ["-c:a", "libopus", "-b:a", "160k"] } else { ["-c:a", "aac", "-b:a", "192k"] }.map(String::from));
+        }
+        None => args.extend(["-map", "0", "-c", "copy"].map(String::from)),
+    }
+    if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
+        args.extend(["-movflags", "+faststart"].map(String::from));
+    }
+    args.extend(tags.iter().cloned());
+    args.push(tmp.clone());
+    let st = Command::new("ffmpeg").args(&args).stdin(Stdio::null()).status().map_err(|e| format!("ffmpeg: {e}"))?;
+    if !st.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("ffmpeg could not finish {path}"));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Recording the live show. Without sound every frame goes to the file: the
+/// show steps exactly one frame of time per frame while recording, and a busy
+/// encoder makes the display wait rather than lose frames. With sound the
+/// frames keep to the clock.
 pub struct Recorder {
-    tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
-    thread: Option<std::thread::JoinHandle<Result<(), String>>>,
+    tx: Option<SyncSender<Arc<Vec<u8>>>>,
+    thread: Option<JoinHandle<Result<(), String>>>,
     pub path: String,
     pub fps: f64,
+    /// a frame of the video for every so many of the display's
+    every: u64,
+    shown: u64,
     pub frames: u64,
     pub credits: Credits,
-    /// what the speakers play, captured from some frame on
     sound: Option<Sound>,
     sound_tried: bool,
     /// how far the picture runs behind the sound it follows (seconds): the
@@ -254,27 +305,42 @@ pub struct Recorder {
     pub sound_delay: f64,
 }
 
-/// The speakers' sound (the default output's monitor: other programs' sound
-/// and fleece's own music alike) going into a raw file while recording.
+/// The sound of a recording, going into a raw file.
 struct Sound {
-    child: Child,
+    from: Source,
     path: String,
+    rate: u32,
     /// the video frame it starts at, and when that was
     frame: u64,
-    t0: std::time::Instant,
+    t0: Instant,
+}
+
+enum Source {
+    /// what the speakers play (the default output's monitor), through parec
+    Speakers(Child),
+    /// fleece's own music, as it goes to the sound device: the samples so far
+    Own { out: BufWriter<File>, samples: u64, failed: bool },
 }
 
 const SOUND_RATE: u32 = 48000;
+/// A display faster than this is recorded at a half, a third... of its rate.
+const MAX_FPS: f64 = 61.0;
+/// The music silent this long (seconds) is silence in the file too; less is
+/// only the sound device taking its samples in blocks.
+const SOUND_GAP: f64 = 0.4;
 
 impl Recorder {
-    pub fn start(path: &str, w: u32, h: u32, fps: f64) -> Result<Recorder, String> {
-        let mut sink = Sink::open(path, w, h, fps, 18, "veryfast", None, None)?;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+    /// Records `w` x `h` frames off a display showing `hz` of them a second.
+    pub fn start(path: &str, w: u32, h: u32, hz: f64) -> Result<Recorder, String> {
+        let every = (hz / MAX_FPS).ceil().max(1.0);
+        let fps = hz / every;
+        let mut sink = Sink::open(path, w, h, fps, 18, "veryfast", true, None, None)?;
+        let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(16);
         let thread = std::thread::Builder::new()
             .name("recorder".into())
             .spawn(move || {
                 for f in rx {
-                    sink.write(&f).map_err(|e| e.to_string())?;
+                    sink.write(&f).map_err(|e| format!("the encoder stopped: {e}"))?;
                 }
                 sink.finish()
             })
@@ -284,6 +350,8 @@ impl Recorder {
             thread: Some(thread),
             path: path.to_string(),
             fps,
+            every: every as u64,
+            shown: 0,
             frames: 0,
             credits: Credits::default(),
             sound: None,
@@ -293,47 +361,98 @@ impl Recorder {
     }
 
     /// Starts recording the sound too, from the next frame on (once: an error
-    /// is not retried). From then on the frames keep to the clock, so the
-    /// picture stays with the sound.
-    pub fn capture_sound(&mut self) -> Result<(), String> {
+    /// is not retried): fleece's own music (`own`: its rate), given to
+    /// `own_sound` as it plays, or what the speakers play. From then on the
+    /// frames keep to the clock, so the picture stays with the sound.
+    pub fn capture_sound(&mut self, own: Option<u32>) -> Result<(), String> {
         if self.sound_tried {
             return Ok(());
         }
         self.sound_tried = true;
         let dir = std::env::var("HOME").map(|h| format!("{h}/.cache/fleece")).unwrap_or_else(|_| ".".into());
         std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
-        let path = format!("{dir}/sound-{}-{}.raw", std::process::id(), self.frames);
+        let name = std::path::Path::new(&self.path).file_stem().unwrap_or_default().to_string_lossy();
+        let path = format!("{dir}/sound-{}-{name}.raw", std::process::id());
         let file = File::create(&path).map_err(|e| format!("{path}: {e}"))?;
-        let child = Command::new("parec")
-            .args(["-d", "@DEFAULT_MONITOR@", "--raw", "--format=s16le", "--channels=2", "--latency-msec=20"])
-            .arg(format!("--rate={SOUND_RATE}"))
-            .stdin(Stdio::null())
-            .stdout(file)
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("parec: {e}"))?;
-        self.sound = Some(Sound { child, path, frame: self.frames, t0: std::time::Instant::now() });
+        let from = match own {
+            Some(_) => Source::Own { out: BufWriter::with_capacity(1 << 16, file), samples: 0, failed: false },
+            None => Source::Speakers(
+                Command::new("parec")
+                    .args(["-d", "@DEFAULT_MONITOR@", "--raw", "--format=s16le", "--channels=2", "--latency-msec=20"])
+                    .arg(format!("--rate={SOUND_RATE}"))
+                    .stdin(Stdio::null())
+                    .stdout(file)
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| {
+                        let _ = std::fs::remove_file(&path);
+                        format!("parec: {e}")
+                    })?,
+            ),
+        };
+        self.sound = Some(Sound { from, path, rate: own.unwrap_or(SOUND_RATE), frame: self.frames, t0: Instant::now() });
         Ok(())
+    }
+
+    /// Whether the sound is fleece's own music (which `own_sound` takes).
+    pub fn wants_own(&self) -> bool {
+        matches!(&self.sound, Some(Sound { from: Source::Own { .. }, .. }))
+    }
+
+    /// What the music has played since the last call (stereo samples, -1..1).
+    /// A stretch with none is silence in the file, so what follows stays
+    /// where it was heard.
+    pub fn own_sound(&mut self, pcm: &[f32]) {
+        let Some(s) = &mut self.sound else { return };
+        let due = s.t0.elapsed().as_secs_f64();
+        if let Source::Own { out, samples, failed } = &mut s.from {
+            let behind = due - (*samples + pcm.len() as u64) as f64 / 2.0 / s.rate as f64;
+            let gap = if behind > SOUND_GAP { (behind * s.rate as f64) as usize * 2 } else { 0 };
+            let mut bytes = vec![0u8; gap * 2];
+            bytes.extend(pcm.iter().flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()));
+            *failed |= out.write_all(&bytes).is_err();
+            *samples += (gap + pcm.len()) as u64;
+        }
     }
 
     pub fn has_sound(&self) -> bool {
         self.sound.is_some()
     }
 
-    /// How many times to write the next frame: once, or with sound as many
-    /// times as keep the video with the clock (0 when ahead, more when the
-    /// rendering fell behind).
-    pub fn due(&self) -> u64 {
+    /// The speakers' sound gone (no sound server, or it went away): dropped,
+    /// and true, once. What came before it is lost with it only if it was
+    /// nothing.
+    pub fn sound_lost(&mut self) -> bool {
+        let Some(Sound { from: Source::Speakers(child), path, .. }) = &mut self.sound else { return false };
+        if !matches!(child.try_wait(), Ok(Some(_))) || std::fs::metadata(&*path).is_ok_and(|m| m.len() > 0) {
+            return false;
+        }
+        let _ = std::fs::remove_file(&*path);
+        self.sound = None;
+        true
+    }
+
+    /// The encoder ended before it was asked to (a full disk, killed).
+    pub fn broken(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| t.is_finished())
+    }
+
+    /// How many times to write the frame now on the display: once (every few
+    /// on a fast one), or with sound as many times as keep the video with the
+    /// clock (0 when ahead, more when the rendering fell behind).
+    pub fn due(&mut self) -> u64 {
+        self.shown += 1;
         match &self.sound {
-            None => 1,
+            None => (self.shown - 1).is_multiple_of(self.every) as u64,
             Some(s) => (s.frame + (s.t0.elapsed().as_secs_f64() * self.fps).round() as u64 + 1).saturating_sub(self.frames),
         }
     }
 
-    /// The next frame (waits while the encoder is busy; never drops).
-    pub fn offer(&mut self, rgb: Vec<u8>) {
-        if let Some(tx) = &self.tx {
-            if tx.send(rgb).is_ok() {
+    /// The next frame, `n` times (waits while the encoder is busy; never drops).
+    pub fn offer(&mut self, rgb: Vec<u8>, n: u64) {
+        let rgb = Arc::new(rgb);
+        for _ in 0..n {
+            if self.tx.as_ref().is_some_and(|tx| tx.send(rgb.clone()).is_ok()) {
                 self.frames += 1;
             }
         }
@@ -344,42 +463,179 @@ impl Recorder {
         self.frames as f64 / self.fps
     }
 
-    /// Ends the file (waits for the encoder) and tags it with the credits.
-    pub fn stop(mut self) -> Result<(), String> {
+    /// Ends the recording. The rest (the encoder's last frames, the sound and
+    /// the credits put in) goes on in a thread, which returns what to say.
+    pub fn stop(mut self) -> JoinHandle<Result<String, String>> {
         drop(self.tx.take());
+        if let Some(Sound { from: Source::Speakers(child), .. }) = &mut self.sound {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        std::thread::spawn(move || self.finish())
+    }
+
+    fn finish(mut self) -> Result<String, String> {
         let video = match self.thread.take().map(|t| t.join()) {
             Some(Ok(r)) => r,
             _ => Err("the recorder thread failed".into()),
         };
-        if let Some(mut s) = self.sound.take() {
-            let _ = s.child.kill();
-            let _ = s.child.wait();
-            let muxed = video.as_ref().map_err(|e| e.clone()).and_then(|_| self.add_sound(&s));
-            let _ = std::fs::remove_file(&s.path);
-            muxed?;
+        // what the encoder left is a video whatever became of the encoder:
+        // the sound and the credits go into it all the same
+        let text = self.credits.write_text(&self.path);
+        let mut sound = Ok(());
+        if let Some(Sound { from: Source::Own { out, failed, .. }, .. }) = &mut self.sound {
+            if out.flush().is_err() || *failed {
+                sound = Err("its sound could not be written whole".to_string());
+            }
         }
-        video?;
-        self.credits.embed(&self.path)
+        let tags = self.credits.tags();
+        let mut done = Err(String::new());
+        if let Some(s) = &self.sound {
+            let raw = Raw { path: &s.path, rate: s.rate, at: s.frame as f64 / self.fps + self.sound_delay };
+            if std::fs::metadata(&s.path).is_ok_and(|m| m.len() > 0) {
+                done = remux(&self.path, Some(&raw), &tags);
+                if done.is_err() {
+                    sound = Err("its sound could not be put in".into());
+                }
+            } else {
+                sound = Err("it has no sound: none came".into());
+            }
+            let _ = std::fs::remove_file(&s.path);
+        }
+        if done.is_err() {
+            done = remux(&self.path, None, &tags);
+        }
+        let what = format!("{:.0} s to {}", self.seconds(), home(&self.path));
+        match (video, done) {
+            (Ok(()), Ok(())) => {
+                text?;
+                match sound {
+                    Ok(()) => Ok(format!("Recorded {what}")),
+                    Err(e) => Ok(format!("Recorded {what}, but {e}")),
+                }
+            }
+            (Err(e), Ok(())) => Err(format!("The recording ended early ({e}): up to {what} kept")),
+            (Err(e), Err(_)) => Err(format!("The recording failed: {e}")),
+            // the video as the encoder left it, whole
+            (Ok(()), Err(e)) => Err(format!("Recorded {what}, but without its sound and credits: {e}")),
+        }
+    }
+}
+
+/// `path` with the home directory as ~, to be read.
+pub fn home(path: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(h) if !h.is_empty() && path.starts_with(&h) => format!("~{}", &path[h.len()..]),
+        _ => path.to_string(),
+    }
+}
+
+/// A file name in `dir` from the local time ("fleece-2026-12-24-133502.mp4"),
+/// one not taken.
+pub fn dated(dir: &str, what: &str, ext: &str) -> String {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Tm {
+        sec: i32,
+        min: i32,
+        hour: i32,
+        mday: i32,
+        mon: i32,
+        year: i32,
+        // the day of the week and year, summer time, the zone (glibc's 56 bytes)
+        rest: [i32; 8],
+    }
+    unsafe extern "C" {
+        fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm;
+    }
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let mut tm = Tm::default();
+    // SAFETY: both point at values of the C library's own layout
+    unsafe { localtime_r(&t, &mut tm) };
+    let base = format!("{dir}/{what}-{:04}-{:02}-{:02}-{:02}{:02}{:02}", tm.year + 1900, tm.mon + 1, tm.mday, tm.hour, tm.min, tm.sec);
+    let free = |b: &String| !std::path::Path::new(&format!("{b}.{ext}")).exists();
+    let name = std::iter::once(base.clone()).chain((2..100).map(|i| format!("{base}-{i}"))).find(free).unwrap_or(base);
+    format!("{name}.{ext}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe(path: &str, what: &str) -> String {
+        let o = Command::new("ffprobe").args(["-v", "error", "-count_frames", "-show_entries", what, "-of", "csv=p=0", path]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().replace('\n', " ")
     }
 
-    /// Puts the captured sound into the finished video, starting where it began.
-    fn add_sound(&self, s: &Sound) -> Result<(), String> {
-        let ext = std::path::Path::new(&self.path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let tmp = format!("{}.sound.{ext}", self.path);
-        let offset = format!("{:.4}", s.frame as f64 / self.fps + self.sound_delay);
-        let rate = SOUND_RATE.to_string();
-        let mut args: Vec<&str> = vec!["-loglevel", "error", "-y", "-i", &self.path, "-itsoffset", &offset];
-        args.extend(["-f", "s16le", "-ar", &rate, "-ac", "2", "-i", &s.path, "-map", "0:v", "-map", "1:a", "-c:v", "copy"]);
-        args.extend(if ext == "webm" { ["-c:a", "libopus", "-b:a", "160k"] } else { ["-c:a", "aac", "-b:a", "192k"] });
-        if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
-            args.extend(["-movflags", "+faststart"]);
+    fn there(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("fleece-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        format!("{}/v.mp4", dir.display())
+    }
+
+    fn credited(r: &mut Recorder) {
+        r.credits.add("electricsheep.243.1", "brood", false);
+    }
+
+    #[test]
+    fn a_fast_display_is_recorded_at_a_part_of_its_rate() {
+        for (hz, fps, every) in [(30.0, 30.0, 1), (60.0, 60.0, 1), (144.0, 48.0, 3), (120.0, 60.0, 2)] {
+            let path = there(&format!("rate{hz}"));
+            let mut r = Recorder::start(&path, 32, 32, hz).unwrap();
+            assert_eq!((r.fps, r.every), (fps, every));
+            let n: u64 = (0..12).map(|_| r.due()).sum();
+            assert_eq!(n, 12 / every);
+            drop(r);
+            let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
         }
-        args.push(&tmp);
-        let st = Command::new("ffmpeg").args(&args).stdin(Stdio::null()).status().map_err(|e| format!("ffmpeg: {e}"))?;
-        if !st.success() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("ffmpeg could not add the sound to {}", self.path));
+    }
+
+    #[test]
+    fn a_recording_is_finished_with_its_credits() {
+        let path = there("whole");
+        let mut r = Recorder::start(&path, 64, 48, 30.0).unwrap();
+        credited(&mut r);
+        for i in 0..45u8 {
+            r.offer(vec![i; 64 * 48 * 3], 1);
         }
-        std::fs::rename(&tmp, &self.path).map_err(|e| format!("{}: {e}", self.path))
+        let said = r.stop().join().unwrap().unwrap();
+        assert!(said.starts_with("Recorded 2 s to ") && !said.contains("but"), "{said}");
+        assert_eq!(probe(&path, "stream=nb_read_frames"), "45");
+        assert!(probe(&path, "format_tags=artist").contains("brood"));
+        assert!(std::path::Path::new(&format!("{path}.credits.txt")).exists());
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+    }
+
+    /// Killed under it, the encoder leaves a video that plays, and the
+    /// recorder knows.
+    #[test]
+    fn a_dead_encoder_is_noticed_and_its_video_kept() {
+        let path = there("killed");
+        let mut r = Recorder::start(&path, 160, 120, 30.0).unwrap();
+        credited(&mut r);
+        let mut seed = 1u32;
+        let mut noise = || (0..160 * 120 * 3).map(|_| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 24) as u8 }).collect::<Vec<u8>>();
+        // the encoder holds back a few dozen frames: enough for whole seconds, and for the pipe's buffer
+        for _ in 0..300 {
+            r.offer(noise(), 1);
+        }
+        let t = Instant::now();
+        while std::fs::metadata(&path).map_or(0, |m| m.len()) < 100_000 && t.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let me = std::process::id();
+        let of = |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let kids = Command::new("ps").args(["--ppid", &me.to_string(), "-o", "pid="]).output().unwrap();
+        for pid in String::from_utf8_lossy(&kids.stdout).split_whitespace().filter(|p| of(p).contains(&path)) {
+            Command::new("kill").args(["-9", pid]).status().unwrap();
+        }
+        while !r.broken() && t.elapsed().as_secs() < 30 {
+            r.offer(noise(), 1);
+        }
+        assert!(r.broken());
+        let said = r.stop().join().unwrap().unwrap_err();
+        assert!(said.contains("ended early") && said.contains("kept"), "{said}");
+        assert!(probe(&path, "stream=nb_read_frames").parse::<u32>().unwrap() >= 30);
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
     }
 }

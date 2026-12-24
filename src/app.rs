@@ -209,6 +209,10 @@ pub struct App {
     titled: u32,
     /// recording the show (R)
     rec: Option<crate::video::Recorder>,
+    /// recordings ended whose files are being finished
+    /// the window's size out of fullscreen, for next time
+    window: (u32, u32),
+    finishing: Vec<std::thread::JoinHandle<Result<String, String>>>,
     /// burn the credit into recorded frames (--credit off / K: metadata only)
     burn_credit: bool,
     /// seconds the burned-in credit shows at the start of a recording
@@ -362,6 +366,8 @@ impl App {
             headless,
             titled: 0,
             rec: None,
+            window: (o.w, o.h),
+            finishing: Vec::new(),
             burn_credit: o.credit,
             credit_secs: o.credit_secs,
             build_ms: 0.0,
@@ -393,10 +399,8 @@ impl App {
         let audio = self.audio_levels();
         // a recording takes the sound from when audio or music is on
         let sound = (self.fx.audio > 0 || self.music.is_some()) && self.track.is_none();
-        if let Some(rec) = self.rec.as_mut().filter(|r| !r.has_sound() && sound) {
-            if let Err(e) = rec.capture_sound() {
-                eprintln!("fleece: recording without sound: {e}");
-            }
+        if sound {
+            self.record_sound();
         }
         let k = AUDIO_STRENGTH[self.fx.audio as usize % 4];
         let [loud, _, _, _, high, beat] = audio.map(|v| v as f64 * k);
@@ -1140,13 +1144,19 @@ impl App {
     }
 
     fn toggle_fullscreen(&mut self) {
-        self.win.toggle_fullscreen();
+        if !self.win.toggle_fullscreen() {
+            self.tell("The display would not change to or from fullscreen".into(), 5.0);
+        }
+        self.cursor = !self.win.is_fullscreen();
         self.fit();
     }
 
     /// Matches the render size to the window (unless it is fixed).
     fn fit(&mut self) {
         let (dw, dh) = self.win.drawable_size();
+        if !self.win.is_fullscreen() {
+            self.window = self.win.window_size();
+        }
         let (rw, rh) = self.fixed.unwrap_or_else(|| render_size(dw, dh, self.scale));
         self.set_render(rw, rh);
         self.hud_dirty = true;
@@ -1552,11 +1562,10 @@ impl App {
             return;
         }
         let dir = std::env::var("HOME").map(|h| format!("{h}/Videos")).unwrap_or_else(|_| ".".into());
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let path = format!("{dir}/fleece-{t}.mp4");
-        // the video runs at the display's rate, one frame per frame shown
-        let fps = (1.0 / self.period).round().max(1.0);
-        match crate::video::Recorder::start(&path, self.rw, self.rh, fps) {
+        let path = crate::video::dated(&dir, "fleece", "mp4");
+        // the video runs at the display's rate (or a part of a fast one's)
+        let hz = (1.0 / self.period).round().max(1.0);
+        match crate::video::Recorder::start(&path, self.rw, self.rh, hz) {
             Ok(r) => {
                 println!("recording to {path}");
                 self.rec = Some(r);
@@ -1568,29 +1577,60 @@ impl App {
         }
     }
 
+    /// Ends the recording; the file is finished in the background.
     pub fn stop_recording(&mut self) {
         if let Some(mut r) = self.rec.take() {
             // the picture follows the sound a frame late (a frame is shown
             // once the next has started) plus the analysis' own lag
             r.sound_delay = self.sound_delay.unwrap_or(1.0 / self.fps.max(1.0) + ANALYSIS_LAG);
-            let (path, frames, secs, fps) = (r.path.clone(), r.frames, r.seconds(), r.fps);
-            match r.stop() {
-                Ok(()) => {
-                    self.tell(format!("Recorded {secs:.0} s to {path}"), 5.0);
-                    println!("recorded {path}: {secs:.1} s, {frames} frames at {fps} fps (credits in its metadata and {path}.credits.txt)")
+            println!("recorded {:.1} s, {} frames at {} fps; finishing {}", r.seconds(), r.frames, r.fps, r.path);
+            self.tell("Finishing the recording".into(), 60.0);
+            self.finishing.push(r.stop());
+        }
+    }
+
+    /// Says how the recordings being finished went (`wait`: all of them).
+    fn finished(&mut self, wait: bool) {
+        while let Some(i) = self.finishing.iter().position(|t| wait || t.is_finished()) {
+            match self.finishing.remove(i).join().unwrap_or_else(|_| Err("The recording could not be finished".into())) {
+                Ok(s) => {
+                    println!("{s}");
+                    self.tell(s, 6.0);
                 }
                 Err(e) => {
-                    eprintln!("fleece: the recording failed: {e}");
-                    self.tell(format!("The recording failed: {e}"), 5.0);
+                    eprintln!("fleece: {e}");
+                    self.tell(e, 10.0);
                 }
             }
+        }
+    }
+
+    /// The sound of a recording: begun once there is any, and noticed when
+    /// none comes.
+    fn record_sound(&mut self) {
+        let Some(rec) = &mut self.rec else { return };
+        if !rec.has_sound() {
+            if let Err(e) = rec.capture_sound(None) {
+                eprintln!("fleece: recording without sound: {e}");
+                self.tell("Recording without sound: the speakers' cannot be heard".into(), 6.0);
+            }
+        } else if rec.sound_lost() {
+            eprintln!("fleece: recording without sound: parec ended");
+            self.tell("Recording without sound: the speakers' cannot be heard".into(), 6.0);
         }
     }
 
     /// Every frame while recording: the picture, the credit burned in
     /// unless turned off, the sheep noted for the file's credits.
     fn record_frame(&mut self) {
-        if self.rec.is_none() {
+        self.finished(false);
+        // the encoder gone: said now, not when R is pressed
+        if self.rec.as_ref().is_some_and(|r| r.broken()) {
+            self.stop_recording();
+        }
+        let Some(rec) = &mut self.rec else { return };
+        let n = rec.due();
+        if n == 0 {
             return;
         }
         let mut rgb = self.r.gpu.read_rgb();
@@ -1602,14 +1642,7 @@ impl App {
         }
         if let Some(rec) = self.rec.as_mut() {
             rec.credits.add(&st.name, &st.nick, st.nc);
-            // with sound, as many copies as keep the picture with it
-            let n = rec.due();
-            for _ in 1..n {
-                rec.offer(rgb.clone());
-            }
-            if n > 0 {
-                rec.offer(rgb);
-            }
+            rec.offer(rgb, n);
         }
     }
 
@@ -1627,7 +1660,7 @@ impl App {
         // in classic, v2's set as V would bring it back
         let f = if self.in_classic { &self.fx_saved } else { &self.fx };
         let text = format!(
-            "--glow {}\n--trails {}\n--tilt {}\n--levels {}\n--drift {}\n--hue {}\n--wobble {}\n--backdrop {}\n--volume {:.0}\n--load-level {}\n--stay {}\n",
+            "--glow {}\n--trails {}\n--tilt {}\n--levels {}\n--drift {}\n--hue {}\n--wobble {}\n--backdrop {}\n--volume {:.0}\n--load-level {}\n--stay {}\n--window {}x{}\n",
             f.glow,
             f.trails,
             f.tilt,
@@ -1639,6 +1672,8 @@ impl App {
             self.volume * 100.0,
             LOADS[self.load as usize].0,
             on(self.pinned),
+            self.window.0,
+            self.window.1,
         );
         if let Err(e) = std::fs::write(crate::settings_path(), text) {
             eprintln!("fleece: could not save the settings: {e}");
@@ -1666,8 +1701,8 @@ impl App {
     pub fn save(&mut self) {
         let dir = std::env::var("HOME").map(|h| format!("{h}/Pictures/fleece")).unwrap_or_else(|_| ".".into());
         let _ = std::fs::create_dir_all(&dir);
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let base = format!("{dir}/sheep-{t}-{}", self.show.cur.id);
+        let path = crate::video::dated(&dir, "sheep", "png");
+        let base = path.trim_end_matches(".png");
         let rgb = self.r.gpu.read_rgb();
         let ok = std::fs::write(format!("{base}.png"), png::encode(self.rw, self.rh, &rgb)).is_ok()
             && std::fs::write(format!("{base}.flam3"), self.show.current(&self.look).to_flam3(self.rw, self.rh)).is_ok();
@@ -1844,12 +1879,15 @@ pub fn window(o: &Opts) {
     }
     // the music's sound device closes before the window takes SDL down
     app.music = None;
-    app.stop_recording();
     app.r.idle();
     app.save_flock();
     if !o.fresh {
         app.save_settings();
     }
+    // the window gone at once, the recording finished behind it
+    app.stop_recording();
+    app.win.hide();
+    app.finished(true);
 }
 
 /// The same loop with no display: `frames` frames at `o.fps`, stats on
@@ -1912,6 +1950,7 @@ pub fn headless(o: &Opts) {
         }
     }
     app.stop_recording();
+    app.finished(true);
     app.r.idle();
     println!("{} frames in {:.1} s", o.frames, t0.elapsed().as_secs_f64());
     if !o.out.is_empty() {
@@ -2002,7 +2041,7 @@ pub fn video(o: &Opts) {
             }
         }
     }
-    let mut sink = crate::video::Sink::open(&o.out, app.rw, app.rh, o.fps, o.crf, "slow", soundtrack.as_deref(), afilter.as_deref()).unwrap_or_else(|e| {
+    let mut sink = crate::video::Sink::open(&o.out, app.rw, app.rh, o.fps, o.crf, "slow", false, soundtrack.as_deref(), afilter.as_deref()).unwrap_or_else(|e| {
         eprintln!("fleece: {e}");
         std::process::exit(1)
     });
