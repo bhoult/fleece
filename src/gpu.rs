@@ -889,6 +889,7 @@ impl Gpu {
                 gl.glCopyNamedBufferSubData(self.cpu[i], self.cpu_got, 0, 0, crate::cpu::Hist::sums(self.bw, self.bh) as isize);
             }
             gl.glUseProgram(self.p_merge);
+            gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 8, self.cpu_got);
             gl.glProgramUniform1i(self.p_merge, self.loc.mg_cpu, cpu.is_some() as i32);
             gl.glProgramUniform1f(self.p_merge, self.loc.mg_decay, decay);
             gl.glProgramUniform2i(self.p_merge, self.loc.mg_size, self.bw as i32, self.bh as i32);
