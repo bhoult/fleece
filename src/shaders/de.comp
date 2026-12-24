@@ -28,9 +28,6 @@ shared vec4 sv[T * T];
 shared float sh[T * T];
 shared uint smax;
 shared int shalo;
-// which buckets of a row are lit, a bit each, and how many are in all
-shared uint slit[2 * T];
-shared uint sn;
 
 // flam3_create_de_filters: kernel k has width cmax / (k + 1)^curve; past 100
 // hits the kernels are spaced by (hits - 100)^curve
@@ -84,15 +81,6 @@ int halo() {
     return far;
 }
 
-// what lit bucket i of the tile's sends to the one dx, dy from it
-vec4 spread(int i, int dx, int dy) {
-    float h = sh[i];
-    float d2 = float(dx * dx + dy * dy);
-    if (d2 > h * h || float(max(abs(dx), abs(dy))) > ceil(h) - 1.0) return vec4(0.0);
-    // gauss(1.5 d / h) = e^(-2 (1.5 d / h)^2)
-    return sv[i] * exp(-4.5 * d2 / (h * h));
-}
-
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     bool inside = p.x < u_size.x && p.y < u_size.y;
@@ -103,10 +91,8 @@ void main() {
     uint li = gl_LocalInvocationIndex;
     if (li == 0u) {
         smax = 0u;
-        sn = 0u;
         shalo = halo();
     }
-    if (li < uint(2 * T)) slit[li] = 0u;
     barrier();
     int hl = shalo;
     if (hl < 0) {
@@ -116,7 +102,6 @@ void main() {
     int w = 16 + 2 * hl;
     ivec2 base = ivec2(gl_WorkGroupID.xy) * 16 - hl;
     float hmax = 0.0;
-    uint n = 0u;
     for (int i = int(li); i < w * w; i += 256) {
         ivec2 q = base + ivec2(i % w, i / w);
         vec4 a = sums(q);
@@ -125,8 +110,6 @@ void main() {
         if (v.w > 0.0) {
             h = kernel_width(u_de.w > 0.0 ? hits_round(q) : a.w);
             v /= knorm[min(int(h * 16.0 + 0.5), 1023)];
-            atomicOr(slit[i / w * 2 + (i % w) / 32], 1u << (i % w & 31));
-            n++;
         }
         sv[i] = v;
         sh[i] = h;
@@ -134,33 +117,22 @@ void main() {
     }
     // the widest kernel here bounds the gather (dense tiles reach little)
     atomicMax(smax, floatBitsToUint(hmax));
-    if (n != 0u) atomicAdd(sn, n);
     barrier();
     if (!inside) return;
     vec4 c = vec4(0.0);
     ivec2 l = ivec2(gl_LocalInvocationID.xy) + hl;
     // a kernel of width h reaches ceil(h) - 1 buckets
     int reach = min(int(ceil(uintBitsToFloat(smax))) - 1, hl);
-    if (int(sn) * 2 < w * w) {
-        // mostly dark: only the lit buckets of each row
-        for (int dy = -reach; dy <= reach; dy++) {
-            int y = l.y + dy;
-            for (int k = 0; k < 2; k++) {
-                int a = max(l.x - reach - 32 * k, 0), b = min(l.x + reach - 32 * k, 31);
-                if (a > b) continue;
-                uint m = slit[2 * y + k] & ((0xffffffffu >> (31 - (b - a))) << a);
-                while (m != 0u) {
-                    int x = findLSB(m) + 32 * k;
-                    m &= m - 1u;
-                    c += spread(y * w + x, x - l.x, dy);
-                }
-            }
-        }
-    } else {
-        for (int dy = -reach; dy <= reach; dy++) {
-            int row = (l.y + dy) * w + l.x;
-            for (int dx = -reach; dx <= reach; dx++) {
-                if (sh[row + dx] > 0.0) c += spread(row + dx, dx, dy);
+    for (int dy = -reach; dy <= reach; dy++) {
+        int row = (l.y + dy) * w + l.x;
+        for (int dx = -reach; dx <= reach; dx++) {
+            int i = row + dx;
+            float h = sh[i];
+            float d2 = float(dx * dx + dy * dy);
+            float hr = ceil(h) - 1.0;
+            if (h > 0.0 && d2 <= h * h && float(max(abs(dx), abs(dy))) <= hr) {
+                // gauss(1.5 d / h) = e^(-2 (1.5 d / h)^2)
+                c += sv[i] * exp(-4.5 * d2 / (h * h));
             }
         }
     }

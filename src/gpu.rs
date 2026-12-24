@@ -291,10 +291,10 @@ fn header() -> String {
 
 impl Gpu {
     pub fn new(gl: Gl, w: u32, h: u32) -> Result<Gpu, String> {
-        // the density estimation tile (16 + 2 reach)^2 x 20 bytes and a few must fit in shared memory
+        // the density estimation tile (16 + 2 reach)^2 x 20 bytes must fit in shared memory
         let mut shared = 0;
         unsafe { gl.glGetIntegerv(GL_MAX_COMPUTE_SHARED_MEMORY_SIZE, &mut shared) };
-        let de_reach = (12..=24u32).rev().find(|r| (16 + 2 * r).pow(2) * 20 + (16 + 2 * r) * 8 + 32 <= shared.max(0) as u32).unwrap_or(12);
+        let de_reach = (12..=24u32).rev().find(|r| (16 + 2 * r).pow(2) * 20 + 16 <= shared.max(0) as u32).unwrap_or(12);
         let hd = header();
         // 64-bit atomics (NVIDIA): one a point instead of four (iterate.comp)
         let ext = if std::env::var_os("FLEECE_NO_INT64").is_none()
