@@ -915,6 +915,7 @@ impl App {
         ];
         // the song: its key, tempo and beat
         if let Some(now) = self.music.as_ref().map(|p| p.now()).filter(|s| !s.is_empty()) {
+            let now = now.replace(" ionian", " major").replace(" aeolian", " minor");
             lines.push(Line::new(12.5, false, now, hud::SOFT));
         }
         lines
