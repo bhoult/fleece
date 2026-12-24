@@ -169,3 +169,27 @@ pub(super) fn out_gain(genre: usize, guest: Option<usize>, style: &str) -> f32 {
     let db = LOUD - at;
     10f32.powf(if db > 0.0 { (0.8 * db).min(2.0) } else { db } / 20.0)
 }
+
+/// Where the leveller's gain settles, by genre (the mean from 25 s to two
+/// minutes of 6 seeds). Started at 1 it left western 3.6 dB loud and an
+/// orchestra 4.6 dB quiet for the first ten seconds, after each switch and
+/// skip too.
+const SETTLED: [f32; NG] = [
+    0.91, 1.08, 1.04, 1.01, 1.17, 1.21, 0.94, 1.16, 1.24, 0.82, 1.11, 0.66, 1.47, 1.69, //
+    1.24, 1.13, 1.22, 1.18, 1.11, 1.18, 1.13, 1.06, 1.15, 1.34, 1.31, 1.15, 1.42, 1.18,
+];
+/// The same of the mixes, by the genre that writes and, on top, the one that
+/// drums (every mix once: within 1.1 dB of it, against 2.8 dB from 1).
+const SETTLED_MIXED: [f32; NG] = [
+    0.78, 1.74, 1.41, 1.12, 1.23, 1.15, 0.97, 1.14, 1.07, 0.74, 1.07, 0.61, 1.25, 1.68, //
+    1.31, 1.18, 1.27, 1.29, 1.10, 1.08, 1.07, 1.13, 1.26, 1.16, 1.46, 1.08, 1.44, 1.22,
+];
+const SETTLED_DRUMMED: [f32; NG] = [
+    1.12, 0.62, 0.79, 0.77, 1.09, 1.02, 0.93, 1.11, 0.90, 1.18, 1.10, 1.16, 1.16, 1.15, //
+    1.10, 0.96, 1.01, 0.99, 0.89, 1.00, 0.95, 1.03, 0.99, 1.13, 1.01, 1.02, 1.07, 1.03,
+];
+
+/// The gain the leveller is to start at for `genre`, drummed by `guest` if a mix.
+pub(super) fn settled(genre: usize, guest: Option<usize>) -> f32 {
+    guest.map_or(SETTLED[genre], |g| SETTLED_MIXED[genre] * SETTLED_DRUMMED[g])
+}
