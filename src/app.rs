@@ -531,18 +531,15 @@ impl App {
     /// time: the iterations get what the frame's other passes leave (one
     /// round at the least).
     fn adapt(&mut self) {
-        if let Some((ms, d)) = self.r.gpu.last_ms {
-            if d > 0 && ms > 0.0 {
-                let per = ms / d as f32;
-                let rest = self.r.gpu.rest_ms.unwrap_or(1.5);
-                let target = (self.period * 1000.0) as f32 * std::env::var("FLEECE_BUDGET").ok().and_then(|b| b.parse().ok()).unwrap_or(self.budget) - rest;
-                let want = (target / per).clamp(1.0, self.max_dispatches as f32);
-                // the measurement is a few frames old: up a third of the way,
-                // down (a frame about to be missed) faster
-                let k = if want < self.dispatches { 0.7 } else { 0.33 };
-                self.dispatches += (want - self.dispatches) * k;
-            }
-        }
+        let Some(per) = self.r.gpu.round_ms.median().filter(|&ms| ms > 0.0) else { return };
+        let rest = self.r.gpu.rest_ms.median().unwrap_or(1.5);
+        let budget = std::env::var("FLEECE_BUDGET").ok().and_then(|b| b.parse().ok()).unwrap_or(self.budget);
+        let target = (self.period * 1000.0) as f32 * budget - rest;
+        let want = (target / per).clamp(1.0, self.max_dispatches as f32);
+        // the measurements are a few frames old: up a third of the way, down
+        // (a frame about to be missed) faster
+        let k = if want < self.dispatches { 0.7 } else { 0.33 };
+        self.dispatches += (want - self.dispatches) * k;
     }
 
     pub fn present(&mut self) {

@@ -49,6 +49,28 @@ pub struct Tone {
     pub exposure: f32,
 }
 
+/// The last few measurements of a time: their median, as one long frame is
+/// often another program's doing.
+#[derive(Clone, Copy, Default)]
+pub struct Recent {
+    v: [f32; 5],
+    n: usize,
+}
+
+impl Recent {
+    fn add(&mut self, x: f32) {
+        self.v[self.n % 5] = x;
+        self.n += 1;
+    }
+
+    pub fn median(&self) -> Option<f32> {
+        let k = self.n.min(5);
+        let mut v = self.v;
+        v[..k].sort_by(f32::total_cmp);
+        (k > 0).then(|| v[k / 2])
+    }
+}
+
 /// What finish.comp counted in a frame: lit pixels' luma in 64 bins, and
 /// how many pixels were lit and saturated, of `pixels`.
 #[derive(Clone, Debug)]
@@ -241,11 +263,10 @@ pub struct Gpu {
     stamps: [[GLuint; STAMPS]; QUERY_RING],
     stamped: [u32; QUERY_RING],
     stamp_frame: usize,
-    /// GPU milliseconds of a frame's passes besides iterate (up at once when
-    /// two frames running took longer, down slowly; None until measured) and
-    /// the last frame's
-    pub rest_ms: Option<f32>,
-    last_rest: f32,
+    /// GPU milliseconds of a frame's passes besides iterate, and of one
+    /// round of iterate
+    pub rest_ms: Recent,
+    pub round_ms: Recent,
     /// FLEECE_PROF: each frame's passes to stderr
     prof: bool,
     nsamples: u32,
@@ -373,8 +394,8 @@ impl Gpu {
             stamps: [[0; STAMPS]; QUERY_RING],
             stamped: [0; QUERY_RING],
             stamp_frame: 0,
-            rest_ms: None,
-            last_rest: 0.0,
+            rest_ms: Recent::default(),
+            round_ms: Recent::default(),
             prof: std::env::var_os("FLEECE_PROF").is_some(),
             nsamples: 1,
             sample_cursor: 0,
@@ -623,8 +644,7 @@ impl Gpu {
         self.has_frame = false;
         // the passes' times were another size's
         self.stamped = [0; QUERY_RING];
-        self.rest_ms = None;
-        self.last_rest = 0.0;
+        (self.rest_ms, self.round_ms) = Default::default();
         self.clear_hist();
         Ok(())
     }
@@ -738,7 +758,9 @@ impl Gpu {
                     gl.glGetQueryObjectui64v(self.queries[old][0], GL_QUERY_RESULT, &mut t0);
                     gl.glGetQueryObjectui64v(self.queries[old][1], GL_QUERY_RESULT, &mut t1);
                 }
-                self.last_ms = Some((t1.saturating_sub(t0) as f32 * 1e-6, self.query_dispatches[old]));
+                let (ms, d) = (t1.saturating_sub(t0) as f32 * 1e-6, self.query_dispatches[old]);
+                self.last_ms = Some((ms, d));
+                self.round_ms.add(ms / d as f32);
             }
         }
     }
@@ -781,14 +803,7 @@ impl Gpu {
                     let (it, n) = self.last_ms.unwrap_or_default();
                     eprintln!("{line}rest={ms:.3} iterate={it:.3}/{n}");
                 }
-                // one long frame may be another program's doing: two in a row count
-                let both = ms.min(self.last_rest);
-                self.last_rest = ms;
-                self.rest_ms = Some(match self.rest_ms {
-                    Some(r) if both > r => both,
-                    Some(r) => r + (ms.min(r) - r) * 0.1,
-                    None => ms,
-                });
+                self.rest_ms.add(ms);
             }
         }
         self.stamp(0);
