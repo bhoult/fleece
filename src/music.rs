@@ -3531,7 +3531,7 @@ impl Song {
             _ => "4/4",
         };
         self.log.push((self.bpm, self.root, self.mode, meter));
-        s.m.out_to = levels::out_gain(self.genre, meter);
+        s.m.out_to = levels::out_gain(self.genre, self.guest, meter);
         if self.piece == 1 {
             s.m.out = s.m.out_to;
         }
