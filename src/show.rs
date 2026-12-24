@@ -276,12 +276,20 @@ impl Show {
         started
     }
 
-    /// Morphs to history entry `i`. False during an edge, or if there is none.
-    pub fn go_to(&mut self, i: usize) -> bool {
-        if matches!(self.phase, Phase::Edge { .. }) || i >= self.history.len() {
+    /// The id of history entry `i`.
+    pub fn id_at(&self, i: usize) -> Option<u32> {
+        self.history.get(i).map(|s| s.id)
+    }
+
+    /// Morphs to the sheep `id` of the history (nothing if it is gone from
+    /// it). False during an edge: ask again.
+    pub fn go_to(&mut self, id: u32) -> bool {
+        if matches!(self.phase, Phase::Edge { .. }) {
             return false;
         }
-        if i != self.pos {
+        if let Some(i) = self.history.iter().position(|s| s.id == id)
+            && i != self.pos
+        {
             let n = self.history[i].clone();
             self.begin_edge(n, Some(i));
             self.seg = 0.0;

@@ -165,11 +165,13 @@ pub struct App {
     /// pictures of the sheep shown lately, by id, and the one asked for
     /// (until the show can go there)
     thumbs: Vec<(u32, hud::Thumb)>,
-    go_to: Option<usize>,
+    go_to: Option<u32>,
     /// the strip of them is up
     strip_up: bool,
     /// how much of the machine the show takes: full, half, light
     load: u8,
+    /// the CPU was on before the light load took it off
+    cpu_before: bool,
     /// the music's volume, and what muting put away
     volume: f32,
     muted: Option<f32>,
@@ -216,6 +218,8 @@ pub struct App {
     /// v2's effects, and the set V brings back after classic
     pub fx: Fx,
     fx_saved: Fx,
+    /// in classic (V), whatever is switched on in it
+    in_classic: bool,
     look: Look,
     /// supersampling: 0 automatic, else buckets per pixel on each axis
     supersample: u32,
@@ -333,6 +337,7 @@ impl App {
             go_to: None,
             strip_up: false,
             load: 0,
+            cpu_before: false,
             volume: o.volume,
             muted: None,
             away: false,
@@ -361,7 +366,8 @@ impl App {
             credit_secs: o.credit_secs,
             build_ms: 0.0,
             fx: o.fx,
-            fx_saved: if o.fx.classic() { o.fx_v2 } else { o.fx },
+            fx_saved: if o.fx_v2.classic() { Fx::V2 } else { o.fx_v2 },
+            in_classic: o.classic,
             look: Look::default(),
             supersample,
             exposure: 0.0,
@@ -688,7 +694,8 @@ impl App {
         }
         want[PICK] = self.pick.is_some();
         // the sheep, where there is room for them and more than one
-        want[STRIP] = up && self.show.place().1 > 1 && dw as f32 >= 1000.0 * (dh as f32 / 1080.0).max(0.9) && dh >= 600;
+        // (and not over the genres)
+        want[STRIP] = up && self.pick.is_none() && self.show.place().1 > 1 && dw as f32 >= 1000.0 * (dh as f32 / 1080.0).max(0.9) && dh >= 600;
         self.strip_up = want[STRIP];
         // whatever was said last, else (unless hidden) the optimizer's progress or result
         let told = self
@@ -846,7 +853,7 @@ impl App {
     /// A small picture of the sheep on screen, once it has come up, for the strip.
     fn take_thumb(&mut self) {
         let id = self.show.cur.id;
-        if self.headless && !self.hud || !self.show.settled() || !self.r.gpu.has_frame || self.thumbs.iter().any(|t| t.0 == id) {
+        if !self.hud || !self.show.settled() || !self.r.gpu.has_frame || self.thumbs.iter().any(|t| t.0 == id) {
             return;
         }
         let rgb = self.r.gpu.read_rgb();
@@ -923,7 +930,7 @@ impl App {
     fn control_rows(&self) -> Vec<(&'static str, Vec<Item>)> {
         use crate::music::GENRES;
         let f = &self.fx;
-        let classic = f.classic();
+        let classic = self.in_classic || f.classic();
         let lines = |n: u32| self.fixed.is_none() && self.rh == n;
         let genre = |g: usize| GENRES[g].to_lowercase();
         let mut sound = vec![
@@ -1413,13 +1420,21 @@ impl App {
 
     /// How much of the machine to take (an index of LOADS).
     fn set_load(&mut self, load: u8) {
+        // what the optimizer was trying no longer holds
+        if let Some(o) = self.opt.take()
+            && o.step.is_some()
+        {
+            self.restore(o.before);
+        }
+        let light = LOADS.len() as u8 - 1;
+        if load == light && self.load != light && self.r.use_gpu {
+            self.cpu_before = self.r.use_cpu;
+            self.r.use_cpu = false;
+        } else if load != light && self.load == light {
+            self.r.use_cpu |= self.cpu_before && self.r.workers() > 0;
+        }
         self.load = load;
         self.budget = LOADS[load as usize].1;
-        if self.r.workers() > 0 && self.r.use_gpu {
-            self.r.use_cpu = load < 2;
-        }
-        // what the optimizer was trying no longer holds
-        self.opt = None;
     }
 
     fn send_volume(&self) {
@@ -1473,9 +1488,15 @@ impl App {
             }
             // v2's effects
             'v' => {
-                if self.fx.classic() {
+                let audio = self.fx.audio;
+                if self.in_classic || self.fx.classic() {
                     self.fx = self.fx_saved;
+                    if audio > 0 {
+                        self.fx.audio = audio;
+                    }
+                    self.in_classic = false;
                 } else {
+                    self.in_classic = true;
                     self.fx_saved = self.fx;
                     self.fx = Fx::CLASSIC;
                 }
@@ -1508,7 +1529,7 @@ impl App {
             }
             c if (hud::GENRE..hud::DRUMMER).contains(&(c as u32)) => self.set_primary((c as usize - hud::GENRE as usize).checked_sub(1)),
             c if (hud::DRUMMER..hud::SHEEP).contains(&(c as u32)) => self.set_drummer((c as usize - hud::DRUMMER as usize).checked_sub(1)),
-            c if (hud::SHEEP..hud::VOLUME as u32).contains(&(c as u32)) => self.go_to = Some(c as usize - hud::SHEEP as usize),
+            c if (hud::SHEEP..hud::VOLUME as u32).contains(&(c as u32)) => self.go_to = self.show.id_at(c as usize - hud::SHEEP as usize),
             'z' => self.optimize(),
             'n' => self.cycle_music(false),
             'j' => self.cycle_secondary(false),
@@ -1603,9 +1624,9 @@ impl App {
     fn save_settings(&self) {
         let on = |b: bool| if b { "on" } else { "off" };
         // in classic, v2's set as V would bring it back
-        let f = if self.fx.classic() { &self.fx_saved } else { &self.fx };
+        let f = if self.in_classic { &self.fx_saved } else { &self.fx };
         let text = format!(
-            "--glow {}\n--trails {}\n--tilt {}\n--levels {}\n--drift {}\n--hue {}\n--wobble {}\n--backdrop {}\n--volume {:.0}\n--load-level {}\n--stay {}\n--credit {}\n",
+            "--glow {}\n--trails {}\n--tilt {}\n--levels {}\n--drift {}\n--hue {}\n--wobble {}\n--backdrop {}\n--volume {:.0}\n--load-level {}\n--stay {}\n",
             f.glow,
             f.trails,
             f.tilt,
@@ -1617,7 +1638,6 @@ impl App {
             self.volume * 100.0,
             LOADS[self.load as usize].0,
             on(self.pinned),
-            on(self.burn_credit),
         );
         if let Err(e) = std::fs::write(crate::settings_path(), text) {
             eprintln!("fleece: could not save the settings: {e}");
@@ -1807,6 +1827,10 @@ pub fn window(o: &Opts) {
         // minimised (and not recording): the music plays on, nothing is drawn
         if app.away && app.rec.is_none() {
             app.r.idle();
+            // what the optimizer measures starts over
+            if let Some(o) = &mut app.opt {
+                (o.frame0, o.t0) = (app.frame, Instant::now());
+            }
             std::thread::sleep(Duration::from_millis(100));
             last = Instant::now();
             continue;

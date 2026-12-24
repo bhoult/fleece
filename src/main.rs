@@ -121,6 +121,7 @@ pub struct Opts {
     stay: bool,
     /// v2's effects, for V when it starts in classic
     fx_v2: app::Fx,
+    classic: bool,
 }
 
 /// Electric Sheep's frame sizes: the standard flock and the HD (gold) one.
@@ -193,7 +194,7 @@ fn sane_settings(text: &str) -> Vec<String> {
             "--trails" | "--tilt" => number(2),
             "--volume" => number(100),
             "--load-level" => matches!(v, "full" | "half" | "light"),
-            "--levels" | "--drift" | "--hue" | "--wobble" | "--backdrop" | "--stay" | "--credit" => matches!(v, "on" | "off"),
+            "--levels" | "--drift" | "--hue" | "--wobble" | "--backdrop" | "--stay" => matches!(v, "on" | "off"),
             _ => false,
         };
         if ok {
@@ -248,6 +249,7 @@ fn parse_args(args: Vec<String>) -> Opts {
         load_level: 0,
         stay: false,
         fx_v2: app::Fx::V2,
+        classic: false,
     };
     let mut seconds: Option<f64> = None;
     // the render size: Electric Sheep's unless a size or scale says otherwise
@@ -409,7 +411,7 @@ fn parse_args(args: Vec<String>) -> Opts {
                 i += 1;
                 o.credit_secs = num(i).max(0.0);
             }
-            "--classic" => o.fx = app::Fx::CLASSIC,
+            "--classic" => (o.fx, o.classic) = (app::Fx::CLASSIC, true),
             "--glow" => {
                 i += 1;
                 o.fx.glow = (num(i) as u8).min(3);
@@ -1200,6 +1202,8 @@ mod tests {
         let o = parse_args(args.iter().map(|s| s.to_string()).chain(["--glow".to_string(), "1".to_string()]).collect());
         // what is given wins over what was saved
         assert_eq!((o.fx.glow, o.fx.drift, o.load_level), (1, false, 2));
+        // the artist's credit is never left out by what an earlier run did
+        assert!(sane_settings("--credit off").is_empty());
         assert!((o.volume - 0.4).abs() < 1e-6 && o.mode == Mode::Window);
     }
 }
