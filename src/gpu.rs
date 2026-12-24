@@ -1109,6 +1109,28 @@ impl Gpu {
         rgb
     }
 
+    /// The finished picture shrunk to `w` pixels wide (no more than it has):
+    /// width, height, RGB8. Only the small picture comes over the bus.
+    pub fn read_small(&self, w: u32) -> (u32, u32, Vec<u8>) {
+        let w = w.clamp(1, self.w);
+        let h = (self.h * w / self.w).max(1);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        // SAFETY: out8 is the picture's size, so at least w x h; the buffer
+        // holds the w x h RGBA8 pixels asked for
+        unsafe {
+            let (gl, p, l) = (&self.gl, self.p_glow, &self.loc.gl);
+            gl.glUseProgram(p);
+            gl.glProgramUniform1i(p, l[0], 6);
+            gl.glProgramUniform2i(p, l[1], w as i32, h as i32);
+            gl.glBindTextureUnit(0, self.shown());
+            gl.glBindImageTexture(2, self.out8, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA8);
+            gl.glDispatchCompute(w.div_ceil(16), h.div_ceil(16), 1);
+            gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            gl.glGetTextureSubImage(self.out8, 0, 0, 0, 0, w as i32, h as i32, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba.len() as i32, rgba.as_mut_ptr() as _);
+        }
+        (w, h, rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect())
+    }
+
     /// What `present` drew (the default framebuffer), RGB8, top row first.
     pub fn read_screen(&self, w: u32, h: u32) -> Vec<u8> {
         let (w, h) = (w as usize, h as usize);

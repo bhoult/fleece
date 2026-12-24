@@ -420,29 +420,6 @@ pub struct Thumb {
 }
 
 impl Thumb {
-    /// `rgb` (`w` x `h`) averaged down to at most `to` pixels wide.
-    pub fn shrink(rgb: &[u8], w: usize, h: usize, to: usize) -> Thumb {
-        let tw = to.min(w).max(1);
-        let th = (h * tw / w.max(1)).max(1);
-        let mut out = Vec::with_capacity(tw * th * 3);
-        for y in 0..th {
-            let (y0, y1) = (y * h / th, ((y + 1) * h / th).max(y * h / th + 1));
-            for x in 0..tw {
-                let (x0, x1) = (x * w / tw, ((x + 1) * w / tw).max(x * w / tw + 1));
-                let mut s = [0usize; 3];
-                for sy in y0..y1 {
-                    for px in rgb[(sy * w + x0) * 3..(sy * w + x1) * 3].chunks_exact(3) {
-                        for k in 0..3 {
-                            s[k] += px[k] as usize;
-                        }
-                    }
-                }
-                out.extend(s.map(|v| (v / ((y1 - y0) * (x1 - x0))) as u8));
-            }
-        }
-        Thumb { w: tw, h: th, rgb: out }
-    }
-
     /// The colour at (`x`, `y`) of 0 to 1, between its pixels.
     fn at(&self, x: f32, y: f32) -> [f32; 3] {
         let (fx, fy) = ((x * self.w as f32 - 0.5).max(0.0), (y * self.h as f32 - 0.5).max(0.0));
@@ -537,11 +514,9 @@ mod tests {
 
     #[test]
     fn the_strip_shows_and_hits_each_sheep() {
-        let t = Thumb::shrink(&[200; 80 * 60 * 3], 80, 60, 24);
-        assert_eq!((t.w, t.h, t.rgb.len()), (24, 18, 24 * 18 * 3));
-        assert!(t.rgb.iter().all(|&v| v == 200));
+        let t = Thumb { w: 24, h: 18, rgb: vec![200; 24 * 18 * 3] };
         // taller, wider and smaller pictures than the box, and none
-        let odd = Thumb::shrink(&[90; 7 * 300 * 3], 7, 300, 24);
+        let odd = Thumb { w: 7, h: 300, rgb: vec![90; 7 * 300 * 3] };
         let (a, b, c) = (button_code(SHEEP, 0), button_code(SHEEP, 1), button_code(SHEEP, 2));
         let card = strip(&[(Some(&t), a, false), (Some(&odd), b, true), (None, c, false)], 1.0, Some(a));
         assert_eq!(card.buttons.len(), 3);

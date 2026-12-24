@@ -857,8 +857,8 @@ impl App {
         if !self.hud || !self.show.settled() || !self.r.gpu.has_frame || self.thumbs.iter().any(|t| t.0 == id) {
             return;
         }
-        let rgb = self.r.gpu.read_rgb();
-        self.thumbs.push((id, hud::Thumb::shrink(&rgb, self.rw as usize, self.rh as usize, 240)));
+        let (w, h, rgb) = self.r.gpu.read_small(240);
+        self.thumbs.push((id, hud::Thumb { w: w as usize, h: h as usize, rgb }));
         if self.thumbs.len() > 24 {
             self.thumbs.remove(0);
         }

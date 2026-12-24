@@ -90,6 +90,7 @@ gl_fns! {
     glTextureParameteri(t: GLuint, p: GLenum, v: GLint);
     glGenerateTextureMipmap(t: GLuint);
     glGetTextureImage(t: GLuint, lvl: GLint, fmt: GLenum, kind: GLenum, size: GLsizei, px: *mut c_void);
+    glGetTextureSubImage(t: GLuint, lvl: GLint, x: GLint, y: GLint, z: GLint, w: GLsizei, h: GLsizei, d: GLsizei, fmt: GLenum, kind: GLenum, size: GLsizei, px: *mut c_void);
     glBindTextureUnit(unit: GLuint, t: GLuint);
     glBindImageTexture(unit: GLuint, t: GLuint, lvl: GLint, layered: u8, layer: GLint, access: GLenum, fmt: GLenum);
     glDispatchCompute(x: GLuint, y: GLuint, z: GLuint);

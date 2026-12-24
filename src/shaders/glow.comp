@@ -8,7 +8,8 @@
 //
 // The same steps blur the picture for the window's backdrop (MODE 1 down,
 // MODE 4 up), and MODE 5 brings the finished picture to eight bits a channel
-// for recordings and stills, dithered so that slow gradients don't band.
+// for recordings and stills, dithered so that slow gradients don't band
+// (MODE 6: shrunk, for the window's small pictures).
 
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(binding = 0) uniform sampler2D src;   // the level read (or the picture)
@@ -16,7 +17,7 @@ layout(binding = 1) uniform sampler2D pic;   // the picture (MODE 3)
 layout(rgba16f, binding = 0) uniform image2D dst;
 layout(rgba16f, binding = 1) uniform writeonly image2D outimg;
 layout(rgba8, binding = 2) uniform writeonly image2D out8;
-uniform int u_mode;       // 0 first level, 1 down, 2 up, 3 composite, 4 up alone, 5 to 8 bits
+uniform int u_mode;       // 0 first level, 1 down, 2 up, 3 composite, 4 up alone, 5 to 8 bits, 6 that shrunk
 uniform ivec2 u_size;     // of what is written
 uniform vec2 u_texel;     // 1 / the size of what is read
 uniform float u_thresh;   // where glow starts (luma)
@@ -42,6 +43,13 @@ void main() {
         float n = fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715))));
         vec3 c = texelFetch(src, p, 0).rgb + u_dither * (n - 0.5) / 255.0;
         imageStore(out8, p, vec4(clamp(c, 0.0, 1.0), 1.0));
+    } else if (u_mode == 6) {
+        // the mean of 8 x 8 bilinear taps over the pixel
+        vec3 c = vec3(0.0);
+        for (int y = 0; y < 8; y++)
+            for (int x = 0; x < 8; x++)
+                c += texture(src, (vec2(p) + (vec2(x, y) + 0.5) / 8.0) / vec2(u_size)).rgb;
+        imageStore(out8, p, vec4(clamp(c / 64.0, 0.0, 1.0), 1.0));
     } else if (u_mode <= 1) {
         // four bilinear taps: a 4 x 4 box of what is read
         vec3 c = texture(src, uv + vec2(-o.x, -o.y)).rgb + texture(src, uv + vec2(o.x, -o.y)).rgb
