@@ -399,9 +399,7 @@ impl App {
         let audio = self.audio_levels();
         // a recording takes the sound from when audio or music is on
         let sound = (self.fx.audio > 0 || self.music.is_some()) && self.track.is_none();
-        if sound {
-            self.record_sound();
-        }
+        self.record_sound(sound);
         let k = AUDIO_STRENGTH[self.fx.audio as usize % 4];
         let [loud, _, _, _, high, beat] = audio.map(|v| v as f64 * k);
         // loud music turns the sheep faster
@@ -788,7 +786,7 @@ impl App {
         if let Some(r) = &self.rec {
             let s = r.seconds() as u64;
             let line = Line::new(14.0, true, format!("{}:{:02}", s / 60, s % 60), hud::BRIGHT);
-            let line = line.and(if r.has_sound() { "   with sound" } else { "   no sound" }, hud::SOFT);
+            let line = line.and(if r.wants_own() { "   with the music" } else if r.has_sound() { "   with sound" } else { "   no sound" }, hud::SOFT);
             let line = line.and(if self.burn_credit { "   R stops" } else { "   credit in metadata only   R stops" }, hud::FAINT);
             // between the other two cards where it fits, else below them
             let y = if w >= 1500.0 * u { m } else if narrow { m + 152.0 * u } else { m + 92.0 * u };
@@ -1579,7 +1577,11 @@ impl App {
 
     /// Ends the recording; the file is finished in the background.
     pub fn stop_recording(&mut self) {
+        self.record_sound(false);
         if let Some(mut r) = self.rec.take() {
+            if let Some(m) = &self.music {
+                m.untap();
+            }
             // the picture follows the sound a frame late (a frame is shown
             // once the next has started) plus the analysis' own lag
             r.sound_delay = self.sound_delay.unwrap_or(1.0 / self.fps.max(1.0) + ANALYSIS_LAG);
@@ -1605,18 +1607,26 @@ impl App {
         }
     }
 
-    /// The sound of a recording: begun once there is any, and noticed when
-    /// none comes.
-    fn record_sound(&mut self) {
+    /// The sound of a recording: begun once there is any (`sound`): fleece's
+    /// own music as it is made, so that nothing else the PC plays gets in and
+    /// the volume does not matter, or else what the speakers play.
+    fn record_sound(&mut self, sound: bool) {
         let Some(rec) = &mut self.rec else { return };
-        if !rec.has_sound() {
-            if let Err(e) = rec.capture_sound(None) {
-                eprintln!("fleece: recording without sound: {e}");
-                self.tell("Recording without sound: the speakers' cannot be heard".into(), 6.0);
+        let mut lost = rec.sound_lost();
+        if sound && !rec.has_sound() {
+            if let Err(e) = rec.capture_sound(self.music.as_ref().map(|_| crate::music::TAP_RATE)) {
+                eprintln!("fleece: {e}");
+                lost = true;
             }
-        } else if rec.sound_lost() {
-            eprintln!("fleece: recording without sound: parec ended");
-            self.tell("Recording without sound: the speakers' cannot be heard".into(), 6.0);
+        }
+        if let (true, Some(m)) = (rec.wants_own(), &self.music) {
+            // (a player begun since the last frame has no tap yet)
+            m.tap();
+            rec.own_sound(&m.take_tap(), m.tap_began());
+        }
+        if lost {
+            eprintln!("fleece: recording without sound");
+            self.tell("Recording without sound: what the speakers play could not be taken".into(), 6.0);
         }
     }
 

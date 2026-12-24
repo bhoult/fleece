@@ -219,7 +219,6 @@ pub fn find(name_: &str) -> Option<usize> {
 
 const RATE: u32 = 48000;
 /// The rate of what `Player::take_tap` gives, frames a second.
-#[allow(dead_code)]
 pub const TAP_RATE: u32 = RATE;
 const SR: f32 = RATE as f32;
 /// Samples per control block: filters, envelopes' coefficients and the

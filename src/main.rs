@@ -136,7 +136,7 @@ fn usage() -> ! {
     eprintln!("              [--tilt 0-2] [--audio [MUSIC]] [--audio-strength 0-3] [--music GENRE] [--sound-delay MS]");
     eprintln!("              [--optimize on|off] [--supersample 1-4] [--taste on|off]");
     eprintln!("              [--load-level full|half|light] [--volume 0-100] [--stay on|off]");
-    eprintln!("       the window starts with the effects, volume and load it was left with, unless they are given (--fresh: the defaults)");
+    eprintln!("       the window starts with the size, effects, volume and load it was left with, unless they are given (--fresh: the defaults)");
     eprintln!("       (default: Electric Sheep's 800x592 frame, scaled to the window, at 30 fps, with v2's");
     eprintln!("       effects: glow, short trails, auto levels, camera drift, motion for every sheep; --classic: none)");
     eprintln!("       --music GENRE: generated music the show follows ({}; or two, as polka+techno: the first's music, the second's drums); a video's soundtrack", music::cli_names());
