@@ -1437,7 +1437,7 @@ const LOOK: usize = 48;
 /// A lookahead peak limiter: the gain each sample needs, its minimum over the
 /// next millisecond, a release, then a millisecond's moving average, applied
 /// to the signal delayed a millisecond (so it is down before any peak arrives).
-/// A peak between two samples counts too (`HALF`): what a DAC or a lossy
+/// A peak between two samples counts too (`between`): what a DAC or a lossy
 /// codec makes of them went up to 1.7 dB over the ceiling without it.
 #[derive(Clone)]
 struct Limiter {
@@ -1450,13 +1450,25 @@ struct Limiter {
     rel: f32,
     n: u64,
     i: usize,
-    /// the last eight samples, the newest last
-    last: [[f32; 2]; 8],
+    /// the last twelve samples, the newest last, and the weights that make
+    /// the signal a quarter, a half and three quarters of the way between the
+    /// middle two of them
+    last: [[f32; 2]; 12],
+    mid: [[f32; 12]; 3],
 }
 
-/// The signal half way between two samples: a windowed sinc over the four
-/// either side, from the nearest out.
-const HALF: [f32; 4] = [0.6105, -0.1462, 0.0392, -0.0035];
+/// The weights of twelve samples (a windowed sinc) for the signal `at` of the
+/// way from the sixth to the seventh.
+fn between(at: f32) -> [f32; 12] {
+    use std::f32::consts::PI;
+    let mut w: [f32; 12] = std::array::from_fn(|k| {
+        let d = k as f32 - 5.0 - at;
+        (PI * d).sin() / (PI * d) * (PI * d / 13.0).cos().powi(2)
+    });
+    let sum: f32 = w.iter().sum();
+    w.iter_mut().for_each(|x| *x /= sum);
+    w
+}
 
 impl Limiter {
     fn new(ceil: f32) -> Limiter {
@@ -1470,19 +1482,25 @@ impl Limiter {
             rel: 1.0 - (-1.0 / (0.08 * SR)).exp(),
             n: 0,
             i: 0,
-            last: [[0.0; 2]; 8],
+            last: [[0.0; 2]; 12],
+            mid: [between(0.25), between(0.5), between(0.75)],
         }
     }
 
     #[inline]
     fn tick(&mut self, l: f32, r: f32) -> (f32, f32) {
         self.last.copy_within(1.., 0);
-        self.last[7] = [l, r];
-        let x = &self.last;
-        // (four samples late, of the 48 the gain has to come down in)
-        // (and 0.8 dB for what so short a sinc misses of the highest)
-        let mid = |c: usize| 1.1 * (0..4).map(|k| HALF[k] * (x[3 - k][c] + x[4 + k][c])).sum::<f32>().abs();
-        let pk = l.abs().max(r.abs()).max(mid(0)).max(mid(1));
+        self.last[11] = [l, r];
+        // (six samples late, of the 48 the gain has to come down in)
+        let mut pk = l.abs().max(r.abs());
+        for w in &self.mid {
+            let (mut a, mut b) = (0.0f32, 0.0f32);
+            for (x, w) in self.last.iter().zip(w) {
+                a += x[0] * w;
+                b += x[1] * w;
+            }
+            pk = pk.max(a.abs()).max(b.abs());
+        }
         let need = if pk > self.ceil { self.ceil / pk } else { 1.0 };
         while self.req.back().is_some_and(|&(_, v)| v >= need) {
             self.req.pop_back();
