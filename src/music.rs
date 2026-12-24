@@ -224,7 +224,8 @@ const SR: f32 = RATE as f32;
 const BLOCK: usize = 32;
 /// The player's writes to pacat, in frames (21 ms).
 const CHUNK: usize = 1024;
-/// A genre switch's crossfade, in samples.
+/// A genre switch's crossfade: how long the old music rings out under the
+/// new, in samples.
 const FADE: u32 = 58000;
 
 // ---------------------------------------------------------------- randomness
@@ -15710,11 +15711,16 @@ impl Mix {
                 let t = &mut self.tmp[..2 * n];
                 nx.render(t);
                 for k in 0..n {
-                    // smoothstep weights that sum to one: no louder than either side
+                    // the new piece in full from its first beat (it starts
+                    // from silence; faded in over the old one's ringing, the
+                    // level fell some 13 dB between them), the old one's
+                    // sounds fading under it in the room its peaks leave
                     let x = ((self.fade + k as u32) as f32 / FADE as f32).min(1.0);
-                    let g = x * x * (3.0 - 2.0 * x);
-                    o[2 * k] = o[2 * k] * (1.0 - g) + t[2 * k] * g;
-                    o[2 * k + 1] = o[2 * k + 1] * (1.0 - g) + t[2 * k + 1] * g;
+                    let g = 1.0 - x * x * (3.0 - 2.0 * x);
+                    for c in 2 * k..2 * k + 2 {
+                        let room = (0.944 - t[c].abs()).max(0.0);
+                        o[c] = t[c] + (o[c] * g).clamp(-room, room);
+                    }
                 }
                 self.fade += n as u32;
                 if self.fade >= FADE {
