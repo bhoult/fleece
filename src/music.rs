@@ -15902,16 +15902,9 @@ unsafe extern "C" fn fill(user: *mut std::ffi::c_void, stream: *mut u8, len: std
 }
 
 impl Player {
-    /// Starts playing the music `genre` (an id: `mix_id`), seeded: through the
-    /// sound device, else pacat. Error if neither plays.
-    // (this branch's app still calls it; the interface's calls `start_at`:
-    // to go once they are merged)
-    #[allow(dead_code)]
-    pub fn start(genre: usize, seed: u64) -> Result<Player, String> {
-        Player::start_at(genre, seed, 1.0)
-    }
-
-    /// The same, at `volume` from its first sample (see `set_volume`).
+    /// Starts playing the music `genre` (an id: `mix_id`), seeded, at `volume`
+    /// from its first sample (see `set_volume`): through the sound device,
+    /// else pacat. Error if neither plays.
     pub fn start_at(genre: usize, seed: u64, volume: f32) -> Result<Player, String> {
         Player::device(genre, seed, volume).or_else(|e| {
             eprintln!("fleece: music through pacat ({e})");
