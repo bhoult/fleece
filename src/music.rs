@@ -21,7 +21,7 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -218,6 +218,9 @@ pub fn find(name_: &str) -> Option<usize> {
 }
 
 const RATE: u32 = 48000;
+/// The rate of what `Player::take_tap` gives, frames a second.
+#[allow(dead_code)]
+pub const TAP_RATE: u32 = RATE;
 const SR: f32 = RATE as f32;
 /// Samples per control block: filters, envelopes' coefficients and the
 /// mixer's smoothing update once a block (and events split blocks).
@@ -15809,10 +15812,86 @@ struct Asks {
     /// the piece playing (the maker only tries this lock, the next buffer
     /// again if it is held)
     now: std::sync::Mutex<Option<Brief>>,
+    tap: Tap,
 }
 
-/// The music as a player makes it, a buffer at a time: the mix, then the
-/// volume (after the limiter).
+/// How many samples a tap holds (11 s of stereo, 4 MB): a take a frame, or
+/// a second, never fills it.
+const TAP_LEN: usize = 1 << 20;
+
+/// The music as made, on its way to a recording: a ring one thread (the
+/// maker) writes and one (the recorder) takes from, neither ever waiting on
+/// the other. Made by the first `Player::tap`, on its thread.
+struct Tap {
+    /// the taps asked for and ended: odd, one is on
+    asked: AtomicU64,
+    /// the tap the maker is on (or was last), as `asked` counts them, told
+    /// once `from`, `at` and `dropped` are that tap's
+    on: AtomicU64,
+    /// f32s' bits
+    ring: OnceLock<Box<[AtomicU32]>>,
+    /// samples ever written (the maker's), and taken (the taker's)
+    head: AtomicU64,
+    tail: AtomicU64,
+    /// the tap's first sample, and when the maker was asked for it
+    /// (nanoseconds after `born`)
+    from: AtomicU64,
+    at: AtomicU64,
+    /// frames that found the ring full
+    dropped: AtomicU64,
+    born: Instant,
+}
+
+impl Tap {
+    fn new() -> Tap {
+        let n = || AtomicU64::new(0);
+        Tap { asked: n(), on: n(), ring: OnceLock::new(), head: n(), tail: n(), from: n(), at: n(), dropped: n(), born: Instant::now() }
+    }
+
+    /// The maker's: `out` (interleaved stereo), its making begun at `t`, into
+    /// the ring if a tap is on; what does not fit is dropped and counted.
+    fn put(&self, out: &[f32], t: Instant) {
+        let asked = self.asked.load(Ordering::Acquire);
+        let (1, Some(ring)) = (asked % 2, self.ring.get()) else {
+            return;
+        };
+        let head = self.head.load(Ordering::Relaxed);
+        if self.on.load(Ordering::Relaxed) != asked {
+            self.from.store(head, Ordering::Relaxed);
+            self.at.store(t.saturating_duration_since(self.born).as_nanos() as u64, Ordering::Relaxed);
+            self.dropped.store(0, Ordering::Relaxed);
+            self.on.store(asked, Ordering::Release);
+        }
+        // (what an earlier tap left is this one's room too)
+        let tail = self.tail.load(Ordering::Acquire).max(self.from.load(Ordering::Relaxed));
+        let n = out.len().min(TAP_LEN - (head - tail) as usize);
+        for (k, x) in out[..n].iter().enumerate() {
+            ring[(head as usize + k) % TAP_LEN].store(x.to_bits(), Ordering::Relaxed);
+        }
+        self.head.store(head + n as u64, Ordering::Release);
+        self.dropped.fetch_add((out.len() - n) as u64 / 2, Ordering::Relaxed);
+    }
+
+    /// Whether the maker has begun the last tap asked for.
+    fn begun(&self) -> bool {
+        let asked = self.asked.load(Ordering::Relaxed);
+        asked > 0 && self.on.load(Ordering::Acquire) == (asked - 1) | 1
+    }
+
+    fn take(&self) -> Vec<f32> {
+        let (true, Some(ring)) = (self.begun(), self.ring.get()) else {
+            return Vec::new();
+        };
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Relaxed).max(self.from.load(Ordering::Relaxed));
+        let v = (tail..head).map(|k| f32::from_bits(ring[k as usize % TAP_LEN].load(Ordering::Relaxed))).collect();
+        self.tail.store(head, Ordering::Release);
+        v
+    }
+}
+
+/// The music as a player makes it, a buffer at a time: the mix, the tap on
+/// it, then the volume (after the limiter).
 struct Maker {
     mix: Mix,
     asks: Arc<Asks>,
@@ -15834,7 +15913,9 @@ impl Maker {
     fn render(&mut self, out: &mut [f32]) {
         self.mix.want = self.asks.want.load(Ordering::Relaxed);
         self.mix.skip = self.asks.skip.load(Ordering::Relaxed);
+        let t = Instant::now();
         self.mix.render(out);
+        self.asks.tap.put(out, t);
         glide(&mut self.vol, f32::from_bits(self.asks.volume.load(Ordering::Relaxed)), out);
         let piece = self.mix.next.as_ref().unwrap_or(&self.mix.cur).song.log.last().copied();
         if piece != self.told
@@ -15923,6 +16004,7 @@ impl Player {
             skip: AtomicU64::new(0),
             volume: AtomicU32::new(volume_bits(volume)),
             now: std::sync::Mutex::new(None),
+            tap: Tap::new(),
         })
     }
 
@@ -16016,6 +16098,60 @@ impl Player {
     /// on the finished sound, glided over some 50 ms so it never clicks.
     pub fn set_volume(&self, volume: f32) {
         self.asks.volume.store(volume_bits(volume), Ordering::Relaxed);
+    }
+
+    /// Starts a tap on the music: from the next buffer on, every sample made
+    /// for the speakers is kept for `take_tap`, as it leaves the limiter,
+    /// before the volume (a recording made with the speakers down or muted
+    /// is not silent). A new tap starts empty; one already on goes on.
+    ///
+    /// Genre switches, mixes and skips happen inside the player and the tap
+    /// runs on through them, but it ends with the player: turning the music
+    /// off (the app's `set_primary(None)`) drops it, and music on again
+    /// (`begin_music`) is another `Player`, untapped.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn tap(&self) {
+        let t = &self.asks.tap;
+        t.ring.get_or_init(|| (0..TAP_LEN).map(|_| AtomicU32::new(0)).collect());
+        if t.asked.load(Ordering::Relaxed) % 2 == 0 {
+            t.asked.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// What was made since the tap began or the last take: interleaved
+    /// stereo at `TAP_RATE`, in whole frames. For one thread to call, more
+    /// often than every 10 s (`tap_dropped`). After `untap`, once more for
+    /// the last of it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn take_tap(&self) -> Vec<f32> {
+        self.asks.tap.take()
+    }
+
+    /// Ends the tap.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn untap(&self) {
+        let t = &self.asks.tap;
+        if t.asked.load(Ordering::Relaxed) % 2 == 1 {
+            t.asked.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Frames of this tap lost to a full buffer (nobody took them in time):
+    /// what is taken after them comes that much too early.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn tap_dropped(&self) -> u64 {
+        let t = &self.asks.tap;
+        if t.begun() { t.dropped.load(Ordering::Relaxed) } else { 0 }
+    }
+
+    /// When the device asked for the tap's first sample (None: not yet).
+    /// A sample `n` frames into the tap reaches the speakers a latency after
+    /// this, plus `n / TAP_RATE` seconds: buffers are asked for ahead, in
+    /// 85 ms pieces, so when it was taken says little.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn tap_began(&self) -> Option<Instant> {
+        let t = &self.asks.tap;
+        t.begun().then(|| t.born + Duration::from_nanos(t.at.load(Ordering::Relaxed)))
     }
 
     /// The volume asked for.
@@ -16446,6 +16582,129 @@ mod tests {
         let mut x = [1.0f32; 8];
         glide(&mut v, 0.2, &mut x);
         assert_eq!(x, [0.2; 8]);
+    }
+
+    /// The tap: the mix to the bit whatever the volume, through a genre
+    /// switch and a skip, what plays unchanged by it; a second tap starts
+    /// empty; what nobody takes is dropped and counted, the ring no longer
+    /// than it is.
+    #[test]
+    fn tap_takes_the_mix_as_made() {
+        let asks = Player::asks(TECHNO, 0.0);
+        let mut p = Maker::new(TECHNO, 7, asks.clone());
+        let mut untapped = Maker::new(TECHNO, 7, Player::asks(TECHNO, 0.0));
+        let mut m = Mix::new(TECHNO, 7);
+        let player =
+            Player { asks: asks.clone(), stop: Arc::default(), frames: Arc::default(), child: None, thread: None, device: None };
+        const N: usize = 2 * 4096;
+        let (mut a, mut b, mut c) = (vec![0.0f32; N], vec![0.0f32; N], vec![0.0f32; N]);
+        let (mut want, mut got) = (Vec::new(), Vec::new());
+        assert!(player.take_tap().is_empty() && player.tap_began().is_none());
+        for k in 0..300 {
+            match k {
+                10 => player.tap(),
+                60 => {
+                    player.set_volume(0.3);
+                    untapped.asks.volume.store(volume_bits(0.3), Ordering::Relaxed);
+                }
+                100 => {
+                    player.set_genre(SKA);
+                    untapped.asks.want.store(SKA, Ordering::Relaxed);
+                    m.want = SKA;
+                }
+                200 => {
+                    player.skip();
+                    untapped.asks.skip.fetch_add(1, Ordering::Relaxed);
+                    m.skip += 1;
+                }
+                290 => player.untap(),
+                _ => {}
+            }
+            p.render(&mut a);
+            untapped.render(&mut c);
+            m.render(&mut b);
+            assert!(a.iter().zip(&c).all(|(x, y)| x.to_bits() == y.to_bits()));
+            if (10..290).contains(&k) {
+                want.extend_from_slice(&b);
+            }
+            if k % 7 == 0 {
+                got.extend(player.take_tap());
+            }
+        }
+        got.extend(player.take_tap());
+        assert!(m.switches == 2 && got.len() == want.len());
+        assert!(got.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits()));
+        assert!(got.iter().any(|x| x.abs() > 0.1) && player.tap_dropped() == 0 && player.tap_began().is_some());
+        // tapped, not taken, and tapped again: only the second's
+        player.tap();
+        p.render(&mut a);
+        player.untap();
+        player.tap();
+        assert!(player.take_tap().is_empty(), "nothing made since");
+        m.render(&mut b);
+        for _ in 0..TAP_LEN / N + 3 {
+            p.render(&mut a);
+        }
+        m.render(&mut b);
+        assert_eq!(player.tap_dropped(), 3 * 4096);
+        let v = player.take_tap();
+        assert!(v.len() == TAP_LEN && v[..N] == b[..]);
+        p.render(&mut a);
+        assert_eq!(player.take_tap().len(), N);
+    }
+
+    /// The tap across threads: whole frames, the ones the player made.
+    #[test]
+    fn tap_from_a_playing_player() {
+        let p = Player::spawn(&["sh", "-c", "exec cat > /dev/null"], 1, 7, 0.0).expect("player");
+        p.tap();
+        let mut v = Vec::new();
+        let t0 = Instant::now();
+        while v.len() < 20 * RATE as usize && t0.elapsed() < Duration::from_secs(60) {
+            v.extend(p.take_tap());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        p.untap();
+        assert!(v.len() >= 20 * RATE as usize && v.len() % 2 == 0 && p.tap_dropped() == 0);
+        // the same music, from some buffer of it on
+        let mut m = Mix::new(1, 7);
+        let mut b = vec![0.0f32; 2 * CHUNK];
+        let found = (0..20000).any(|_| {
+            m.render(&mut b);
+            b[..] == v[..2 * CHUNK]
+        });
+        assert!(found);
+        for c in v[2 * CHUNK..].chunks_exact(2 * CHUNK) {
+            m.render(&mut b);
+            assert!(b[..] == *c);
+        }
+    }
+
+    /// What the tap costs the callback: buffers with one on and off by turns.
+    #[test]
+    #[ignore = "a timing: cargo test --release --bin fleece tap_cost -- --ignored --nocapture"]
+    fn tap_cost() {
+        let asks = Player::asks(TECHNO, 1.0);
+        asks.tap.ring.get_or_init(|| (0..TAP_LEN).map(|_| AtomicU32::new(0)).collect());
+        let x: Vec<f32> = (0..2 * 4096).map(|k| k as f32 * 1e-5).collect();
+        let mut p = Maker::new(TECHNO, 7, asks.clone());
+        let mut buf = vec![0.0f32; 2 * 4096];
+        let (mut put, mut made) = (Vec::new(), Vec::new());
+        asks.tap.asked.store(1, Ordering::Release);
+        for _ in 0..600 {
+            let t0 = Instant::now();
+            asks.tap.put(&x, t0);
+            put.push(t0.elapsed().as_secs_f64() * 1e6);
+            asks.tap.take();
+            let t0 = Instant::now();
+            p.render(&mut buf);
+            made.push(t0.elapsed().as_secs_f64() * 1e6);
+            asks.tap.take();
+        }
+        for (what, v) in [("the tap", &mut put), ("a buffer, tapped", &mut made)] {
+            v.sort_by(f64::total_cmp);
+            println!("{what}: median {:.1} us, p99 {:.1}, max {:.1} (4096 frames)", v[300], v[594], v[599]);
+        }
     }
 
     #[test]
