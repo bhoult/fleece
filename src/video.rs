@@ -327,9 +327,9 @@ enum Source {
 const SOUND_RATE: u32 = 48000;
 /// A display faster than this is recorded at a half, a third... of its rate.
 const MAX_FPS: f64 = 61.0;
-/// From the music being asked for by the sound device to its being heard
-/// (seconds): a buffer of it.
-const OWN_LATENCY: f64 = 0.085;
+/// From the music being asked for by the sound device to its leaving the
+/// sound server (seconds): measured through SDL and PipeWire.
+const OWN_LATENCY: f64 = 0.045;
 
 impl Recorder {
     /// Records `w` x `h` frames off a display showing `hz` of them a second.

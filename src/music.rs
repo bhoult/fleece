@@ -16206,7 +16206,6 @@ impl Player {
     /// runs on through them, but it ends with the player: turning the music
     /// off (the app's `set_primary(None)`) drops it, and music on again
     /// (`begin_music`) is another `Player`, untapped.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn tap(&self) {
         let t = &self.asks.tap;
         t.ring.get_or_init(|| (0..TAP_LEN).map(|_| AtomicU32::new(0)).collect());
@@ -16219,13 +16218,11 @@ impl Player {
     /// stereo at `TAP_RATE`, in whole frames. For one thread to call, more
     /// often than every 10 s (`tap_dropped`). After `untap`, once more for
     /// the last of it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn take_tap(&self) -> Vec<f32> {
         self.asks.tap.take()
     }
 
     /// Ends the tap.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn untap(&self) {
         let t = &self.asks.tap;
         if t.asked.load(Ordering::Relaxed) % 2 == 1 {
@@ -16247,7 +16244,6 @@ impl Player {
     /// made 85 ms at a time): some 45 ms through SDL (measured to the sound
     /// server's output; a card's or a headset's own delay comes after), some
     /// 0.5 s through pacat (a full pipe and its 200 ms: reckoned).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn tap_began(&self) -> Option<Instant> {
         let t = &self.asks.tap;
         t.begun().then(|| t.born + Duration::from_nanos(t.at.load(Ordering::Relaxed)))
