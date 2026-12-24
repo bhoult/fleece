@@ -15885,6 +15885,9 @@ unsafe extern "C" fn fill(user: *mut std::ffi::c_void, stream: *mut u8, len: std
 impl Player {
     /// Starts playing the music `genre` (an id: `mix_id`), seeded: through the
     /// sound device, else pacat. Error if neither plays.
+    // (this branch's app still calls it; the interface's calls `start_at`:
+    // to go once they are merged)
+    #[allow(dead_code)]
     pub fn start(genre: usize, seed: u64) -> Result<Player, String> {
         Player::start_at(genre, seed, 1.0)
     }
@@ -16004,7 +16007,8 @@ impl Player {
     }
 
     /// The volume asked for.
-    pub fn volume(&self) -> f32 {
+    #[cfg(test)]
+    fn volume(&self) -> f32 {
         f32::from_bits(self.asks.volume.load(Ordering::Relaxed))
     }
 
