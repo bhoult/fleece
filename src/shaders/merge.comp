@@ -41,16 +41,17 @@ float bucket(ivec2 p) {
     vec4 v = vec4(hist[i]);
 #endif
     if (scpu.x != 0u) {
-        // the workers' next histogram is this one: cleared where they wrote
-        // (the bus is slow)
         uvec2 l = got[i], h = uvec2(0u);
-        if (l != uvec2(0u)) cpu[i] = uvec2(0u);
         if (scpu.y != 0u) {
+            // the workers' next histogram is this one (gpu.rs clears the rest)
             uint j = uint(u_size.x * u_size.y) + gl_NumWorkGroups.x * gl_NumWorkGroups.y + i;
             h = cpu[j];
             if (h != uvec2(0u)) cpu[j] = uvec2(0u);
         }
-        v += vec4(exact(l, h));
+        vec4 c = vec4(exact(l, h));
+        // a worker still in the frame before can leave a carry whose sum was
+        // cleared: no colour is over 255 a point
+        v += vec4(min(c.rgb, 255.0 * c.w), c.w);
     }
     if (u_decay > 0.0) v += u_decay * imageLoad(acc, p);
     imageStore(acc, p, v);
@@ -66,8 +67,6 @@ void main() {
             // (two u32 to an element)
             uint a = 2u * uint(u_size.x * u_size.y) + t, b = a + n;
             scpu = uvec2(got[a / 2u][a & 1u], got[b / 2u][b & 1u]);
-            if (scpu.x != 0u) cpu[a / 2u][a & 1u] = 0u;
-            if (scpu.y != 0u) cpu[b / 2u][b & 1u] = 0u;
         }
     }
     barrier();

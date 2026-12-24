@@ -840,8 +840,10 @@ impl Gpu {
             gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
             let zero = 0u32;
             gl.glClearNamedBufferData(self.hist, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero as *const u32 as _);
-            // merge.comp cleared the CPU's as it read it
             if let Some(i) = cpu {
+                // the CPU's sums from the zeros just made, in one piece as they
+                // came (merge.comp cleared the carries it read)
+                gl.glCopyNamedBufferSubData(self.hist, self.cpu[i], 0, 0, crate::cpu::Hist::sums(self.bw, self.bh) as isize);
                 if !self.fence[i].is_null() {
                     gl.glDeleteSync(self.fence[i]);
                 }

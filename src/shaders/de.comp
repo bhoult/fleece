@@ -25,7 +25,7 @@ uniform vec4 u_de;       // cmax (0 = off), cmin, curve, unused
 // how many tiles away that is
 #define TILES ((DE_R + 15) / 16)
 shared vec4 sv[T * T];
-shared float sh[T * T];
+shared float sh2[T * T]; // the kernels' widths squared (0: not lit)
 shared uint smax;
 shared int shalo;
 
@@ -103,7 +103,7 @@ void main() {
             v /= knorm[min(int(h * 16.0 + 0.5), 1023)];
         }
         sv[i] = v;
-        sh[i] = h;
+        sh2[i] = h * h;
         hmax = max(hmax, h);
     }
     // the widest kernel here bounds the gather (dense tiles reach little)
@@ -118,13 +118,10 @@ void main() {
         int row = (l.y + dy) * w + l.x;
         for (int dx = -reach; dx <= reach; dx++) {
             int i = row + dx;
-            float h = sh[i];
+            float h2 = sh2[i];
             float d2 = float(dx * dx + dy * dy);
-            float hr = ceil(h) - 1.0;
-            if (h > 0.0 && d2 <= h * h && float(max(abs(dx), abs(dy))) <= hr) {
-                // gauss(1.5 d / h) = e^(-2 (1.5 d / h)^2)
-                c += sv[i] * exp(-4.5 * d2 / (h * h));
-            }
+            // gauss(1.5 d / h) = e^(-2 (1.5 d / h)^2)
+            if (d2 < h2) c += sv[i] * exp(-4.5 * d2 / h2);
         }
     }
     imageStore(dens, p, c);
