@@ -1438,7 +1438,7 @@ const LOOK: usize = 48;
 /// next millisecond, a release, then a millisecond's moving average, applied
 /// to the signal delayed a millisecond (so it is down before any peak arrives).
 /// A peak between two samples counts too (`between`): what a DAC or a lossy
-/// codec makes of them went up to 1.7 dB over the ceiling without it.
+/// codec makes of them reached +1.7 dBTP without it.
 #[derive(Clone)]
 struct Limiter {
     ceil: f32,
