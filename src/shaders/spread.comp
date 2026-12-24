@@ -1,0 +1,287 @@
+// v2's density estimation. flam3's (de.comp) takes the width of a bucket's
+// kernel from the hits the bucket got, whatever is round it: at a live frame's
+// few hits that smears fine structure into a haze. Here a bucket looks at the
+// squares of 4 to 32 buckets round it. What its hits vary by there is part
+// noise, part structure, and averaging over 2 x 2 buckets tells them apart: it
+// leaves a quarter of the noise, but structure stays (S = 4 V1 - V0, with V0
+// the variance and V1 that of the 2 x 2 means; no guess at how the noise is
+// distributed, as some flames' hits come in clumps). The kernel gets the size
+// where the noise it leaves and the structure it blurs weigh least, at most
+// three times flam3's (an even, dim area needs more than flam3's to lose its
+// grain). As the hits grow it shrinks to nothing, as flam3's does.
+//
+// Neighbours' kernels differ in width, so what reaches a bucket need not add
+// up to one kernel, which would show as grain of its own: the kernels alone,
+// empty buckets' too, are summed as well, and the picture divided by that.
+//
+// Kernels wider than 6 buckets are laid on coarser grids (cells of 2, 4 and
+// 8 buckets), so none reaches further than 5 cells: wide kernels cost little.
+//   STEP 0: V0 and V1 of every square
+//   STEP 1: those smoothed a little (a tent over 3 x 3 squares)
+//   STEP 2: every bucket's share of the picture and its kernel's width, on
+//           the grid for that width
+//   STEP 3: a grid's kernels spread, and the next coarser grid's result added
+//   STEP 4: the same for the finest grid, and the division
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+uniform ivec2 u_size;    // buckets
+#define GRIDS 4
+
+// past the picture's edges the histogram is mirrored
+ivec2 mirrored(ivec2 p, ivec2 size) {
+    ivec2 e = size - 1;
+    return clamp(e - abs(e - abs(p)), ivec2(0), e);
+}
+
+#if STEP == 0
+
+layout(binding = 0) uniform sampler2D acc;
+layout(rg32f, binding = 0) uniform writeonly image2D v4;
+layout(rg32f, binding = 1) uniform writeonly image2D v8;
+layout(rg32f, binding = 2) uniform writeonly image2D v16;
+layout(rg32f, binding = 3) uniform writeonly image2D v32;
+// per 2 x 2 buckets: the mean of ln(1 + 4 hits), of its square, and the
+// square of the mean
+shared vec3 sm[256];
+
+// the mean of the four at `s` apart, kept at the first
+bool four(uint li, uint s) {
+    uvec2 q = uvec2(li & 15u, li >> 4);
+    if (((q.x | q.y) & (2u * s - 1u)) != 0u) return false;
+    sm[li] = 0.25 * (sm[li] + sm[li + s] + sm[li + 16u * s] + sm[li + 17u * s]);
+    return true;
+}
+
+vec4 variances(vec3 m) { return vec4(max(m.yz - m.x * m.x, 0.0), 0.0, 0.0); }
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    vec2 m = vec2(0.0);
+    for (int i = 0; i < 4; i++) {
+        // (the logarithm, near enough what is seen, keeps a bright line from
+        // counting as structure all round it)
+        float z = log(1.0 + 4.0 * texelFetch(acc, mirrored(2 * q + ivec2(i & 1, i >> 1), u_size), 0).w);
+        m += 0.25 * vec2(z, z * z);
+    }
+    uint li = gl_LocalInvocationIndex;
+    sm[li] = vec3(m, m.x * m.x);
+    barrier();
+    if (four(li, 1u)) imageStore(v4, q >> 1, variances(sm[li]));
+    barrier();
+    if (four(li, 2u)) imageStore(v8, q >> 2, variances(sm[li]));
+    barrier();
+    if (four(li, 4u)) imageStore(v16, q >> 3, variances(sm[li]));
+    barrier();
+    if (four(li, 8u)) imageStore(v32, q >> 4, variances(sm[li]));
+}
+
+#elif STEP == 1
+
+layout(binding = 0) uniform sampler2D src;
+layout(rg32f, binding = 0) uniform writeonly image2D dst;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= u_size.x || p.y >= u_size.y) return;
+    // four bilinear taps between the squares make the 1 2 1 tent
+    vec2 t = 1.0 / vec2(u_size), uv = (vec2(p) + 0.5) * t, o = 0.5 * t;
+    imageStore(dst, p, 0.25 * (texture(src, uv - o) + texture(src, uv + o)
+                             + texture(src, uv + vec2(o.x, -o.y)) + texture(src, uv + vec2(-o.x, o.y))));
+}
+
+#elif STEP == 2
+
+layout(binding = 0) uniform sampler2D acc;
+layout(binding = 1) uniform sampler2D v4;
+layout(binding = 2) uniform sampler2D v8;
+layout(binding = 3) uniform sampler2D v16;
+layout(binding = 4) uniform sampler2D v32;
+layout(rgba16f, binding = 0) uniform writeonly image2D v0;
+layout(rgba16f, binding = 1) uniform writeonly image2D v1;
+layout(rgba16f, binding = 2) uniform writeonly image2D v2;
+layout(rgba16f, binding = 3) uniform writeonly image2D v3;
+layout(rg16f, binding = 4) uniform writeonly image2D h0; // width in cells, kernels per bucket
+layout(rg16f, binding = 5) uniform writeonly image2D h1;
+layout(rg16f, binding = 6) uniform writeonly image2D h2;
+layout(rg16f, binding = 7) uniform writeonly image2D h3;
+uniform vec2 u_k;        // k1 = brightness * 268 / 256, k2 = (ppu ss)^2 / samples
+uniform vec4 u_de;       // flam3's cmax, cmin and curve
+
+shared vec4 sv[256]; // colour * t, t
+shared float sh[256];
+shared uint slit;
+
+// noise and structure in the squares of 2^l buckets round uv
+vec2 split(vec2 v, float l) {
+    float s = max(4.0 * v.y - v.x, 0.0), noise = max(v.x - s, 1e-9);
+    // what s may be by chance does not count, and blur is worth 0.3 of the
+    // noise it takes away (measured against long renders)
+    return vec2(noise, 0.3 * max(s - 2.0 * noise * exp2(-l), 0.0));
+}
+
+// how far to spread bucket p
+float width(ivec2 p) {
+    vec2 at = vec2(p) + 0.5;
+    vec2 a = split(texture(v4, at / vec2(4 * textureSize(v4, 0))).rg, 2.0);
+    vec2 b = split(texture(v8, at / vec2(8 * textureSize(v8, 0))).rg, 3.0);
+    vec2 c = split(texture(v16, at / vec2(16 * textureSize(v16, 0))).rg, 4.0);
+    vec2 d = split(texture(v32, at / vec2(32 * textureSize(v32, 0))).rg, 5.0);
+    // the means over 1, 2, 4, 8, 16 and 32 buckets weighed by one over the
+    // error of each squared: the noise it leaves, and the structure lost
+    float w0 = 1.0 / (a.x * a.x);
+    vec4 w = 1.0 / vec4(a.x / 4.0 + 0.5 * a.y, a.x / 16.0 + a.y, b.x / 64.0 + b.y, c.x / 256.0 + c.y);
+    float w5 = 1.0 / (d.x / 1024.0 + d.y);
+    w *= w;
+    w5 *= w5;
+    float l = (dot(w, vec4(1.0, 2.0, 3.0, 4.0)) + 5.0 * w5) / (w0 + w.x + w.y + w.z + w.w + w5);
+    // the gaussian that averages as much as a square of 2^l
+    return 0.87 * exp2(l);
+}
+
+// flam3_create_de_filters: kernel k has width cmax / (k + 1)^curve; past 100
+// hits the kernels are spaced by (hits - 100)^curve
+float widest(float f) {
+    float k = f <= 100.0 ? max(ceil(f) - 1.0, 0.0) : pow(floor(pow(f - 100.0, u_de.z)), 1.0 / u_de.z) + 100.0;
+    return 3.0 * max(u_de.x / pow(k + 1.0, u_de.z), 1.0);
+}
+
+// the mean over cell `c` (of `s` buckets) of the kernels on grid `g`, and
+// their width in cells and number
+void cell(int g, int s, ivec2 c, out vec4 v, out vec4 h) {
+    v = vec4(0.0);
+    h = vec4(0.0);
+    float w = 0.0;
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * 16;
+    float lo = 3.0 * float(s), hi = g == GRIDS - 1 ? 1e9 : 2.0 * lo;
+    for (int y = c.y * s; y < (c.y + 1) * s; y++) {
+        for (int x = c.x * s; x < (c.x + 1) * s; x++) {
+            int i = y * 16 + x;
+            if (base.x + x < u_size.x && base.y + y < u_size.y) w += 1.0;
+            if (sh[i] < lo || sh[i] >= hi) continue;
+            v += sv[i];
+            h.xy += vec2(sh[i], 1.0);
+        }
+    }
+    if (h.y == 0.0) return;
+    // the grid itself blurs by half a cell (its cells, and the bilinear way
+    // back): so much less for the kernel
+    h.x /= h.y * float(s);
+    h.x = sqrt(max(h.x * h.x - 2.25, 1.0));
+    h.y /= w;
+    v /= w;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy), q = ivec2(gl_LocalInvocationID.xy), t = ivec2(gl_WorkGroupID.xy);
+    uint li = gl_LocalInvocationIndex;
+    if (li == 0u) slit = 0u;
+    barrier();
+    vec4 v = vec4(0.0), h = vec4(0.0);
+    if (p.x < u_size.x && p.y < u_size.y) {
+        vec4 a = texelFetch(acc, p, 0);
+        if (a.w > 0.0) v = vec4(a.rgb / (255.0 * a.w), 1.0) * (u_k.x * log(1.0 + a.w * u_k.y));
+        h.xy = vec2(max(min(width(p), widest(a.w)), u_de.y), 1.0);
+        if (h.x < 1.15) h.x = 1.0;
+    }
+    sv[li] = v;
+    sh[li] = h.x;
+    bool fine = h.x < 6.0;
+    if (!fine) atomicOr(slit, 1u);
+    imageStore(v0, p, fine ? v : vec4(0.0));
+    imageStore(h0, p, fine ? h : vec4(0.0));
+    barrier();
+    bool any = slit != 0u;
+    v = h = vec4(0.0);
+    if (max(q.x, q.y) < 8) {
+        if (any) cell(1, 2, q, v, h);
+        imageStore(v1, t * 8 + q, v);
+        imageStore(h1, t * 8 + q, h);
+    }
+    if (max(q.x, q.y) < 4) {
+        if (any) cell(2, 4, q, v, h);
+        imageStore(v2, t * 4 + q, v);
+        imageStore(h2, t * 4 + q, h);
+    }
+    if (max(q.x, q.y) < 2) {
+        if (any) cell(3, 8, q, v, h);
+        imageStore(v3, t * 2 + q, v);
+        imageStore(h3, t * 2 + q, h);
+    }
+}
+
+#else
+
+layout(binding = 1) uniform sampler2D val;
+layout(binding = 2) uniform sampler2D wid;
+layout(binding = 3) uniform sampler2D coarser;
+layout(binding = 4) uniform sampler2D coarser_sum;
+layout(std430, binding = 5) readonly buffer Norm { float knorm[]; };
+#if STEP == 4
+layout(rgba32f, binding = 0) uniform writeonly image2D dens;
+#else
+layout(rgba16f, binding = 0) uniform writeonly image2D dens;
+layout(r16f, binding = 1) uniform writeonly image2D sum;
+#endif
+uniform int u_last; // the coarsest grid: nothing to add
+
+#define REACH 5
+#define T (16 + 2 * REACH)
+shared vec4 sv[T * T];
+shared vec2 sh[T * T]; // the widths squared, the kernels' weights
+shared uint smax;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    uint li = gl_LocalInvocationIndex;
+    if (li == 0u) smax = 0u;
+    barrier();
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * 16 - REACH;
+    float hmax = 0.0;
+    for (int i = int(li); i < T * T; i += 256) {
+        ivec2 q = mirrored(base + ivec2(i % T, i / T), u_size);
+        vec2 h = texelFetch(wid, q, 0).rg;
+        vec4 v = vec4(0.0);
+        if (h.x > 0.0) {
+            float n = 1.0 / knorm[min(int(h.x * 16.0 + 0.5), 1023)];
+            v = texelFetch(val, q, 0) * n;
+            h.y *= n;
+        }
+        sv[i] = v;
+        sh[i] = vec2(h.x * h.x, h.y);
+        hmax = max(hmax, h.x);
+    }
+    atomicMax(smax, floatBitsToUint(hmax));
+    barrier();
+    if (p.x >= u_size.x || p.y >= u_size.y) return;
+    vec4 c = vec4(0.0);
+    float n = 0.0;
+    int reach = min(int(ceil(uintBitsToFloat(smax))) - 1, REACH);
+    ivec2 l = ivec2(gl_LocalInvocationID.xy) + REACH;
+    for (int dy = -reach; dy <= reach; dy++) {
+        int row = (l.y + dy) * T + l.x;
+        for (int dx = -reach; dx <= reach; dx++) {
+            // gauss(1.5 d / h) = e^(-2 (1.5 d / h)^2)
+            float d2 = float(dx * dx + dy * dy);
+            vec2 h = sh[row + dx];
+            if (d2 < h.x) {
+                float w = exp(-4.5 * d2 / h.x);
+                c += sv[row + dx] * w;
+                n += h.y * w;
+            }
+        }
+    }
+    if (u_last == 0) {
+        vec2 uv = (vec2(p) + 0.5) / vec2(2 * textureSize(coarser, 0));
+        c += texture(coarser, uv);
+        n += texture(coarser_sum, uv).r;
+    }
+#if STEP == 4
+    c /= max(n, 0.3);
+#else
+    imageStore(sum, p, vec4(n));
+#endif
+    imageStore(dens, p, c);
+}
+
+#endif

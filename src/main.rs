@@ -749,7 +749,7 @@ fn shot(o: &Opts) {
     let mut first = true;
     let (mut gi, mut ci) = (0u64, 0u64);
     loop {
-        if let Some(st) = r.step(&s, tone, ppu * ppu, 8, true, first) {
+        if let Some(st) = r.step(&s, tone, ppu * ppu, 8.0, true, first) {
             gi += st.gpu_iters;
             ci += st.cpu_iters;
         }
@@ -864,7 +864,7 @@ fn varcheck(o: &Opts) {
             r.use_cpu = side == 0;
             let mut first = true;
             for _ in 0..if side == 0 { 40 } else { 2 } {
-                r.step(&s, tone, ppu * ppu, 2, true, first);
+                r.step(&s, tone, ppu * ppu, 2.0, true, first);
                 first = false;
                 r.gpu.finish();
             }
@@ -984,12 +984,12 @@ fn bench(o: &Opts) {
             } else {
                 r.gpu.use_variations(&ids, true);
             }
-            r.step(&s, tone, ppu * ppu, 4, false, true);
+            r.step(&s, tone, ppu * ppu, 4.0, false, true);
             r.gpu.finish();
             // the best of several runs: the GPU is shared, interference only slows
             for _ in 0..o.repeat.max(1) {
                 let t = std::time::Instant::now();
-                r.step(&s, tone, ppu * ppu, 24, false, false);
+                r.step(&s, tone, ppu * ppu, 24.0, false, false);
                 r.gpu.finish();
                 *rate = f64::max(*rate, 24.0 * gpu::WALKERS as f64 * gpu::ITERS as f64 / t.elapsed().as_secs_f64());
             }
@@ -1002,7 +1002,7 @@ fn bench(o: &Opts) {
         r.use_cpu = r.workers() > 0;
         let mut cs = 0.0;
         if r.use_cpu {
-            r.step(&s, tone, ppu * ppu, 0, false, true);
+            r.step(&s, tone, ppu * ppu, 0.0, false, true);
             let t = std::time::Instant::now();
             std::thread::sleep(std::time::Duration::from_secs(2));
             let st = r.finish(false).unwrap();

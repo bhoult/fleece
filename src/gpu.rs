@@ -71,6 +71,18 @@ impl Recent {
     }
 }
 
+/// The least of a round a frame gets: past that the picture is all grain.
+pub const LEAST_ROUND: f32 = 0.25;
+
+/// The rounds of iterate for the next frame, `now` being the last one's: what
+/// `budget` ms leave beside the other passes' `rest`, at `per` ms a round.
+/// The measurements are a few frames old: up a third of the way, down (a
+/// frame about to be missed) faster.
+pub fn next_rounds(now: f32, per: f32, rest: f32, budget: f32, most: f32) -> f32 {
+    let want = ((budget - rest) / per).clamp(LEAST_ROUND, most);
+    now + (want - now) * if want < now { 0.7 } else { 0.33 }
+}
+
 /// What finish.comp counted in a frame: lit pixels' luma in 64 bins, and
 /// how many pixels were lit and saturated, of `pixels`.
 #[derive(Clone, Debug)]
@@ -109,6 +121,40 @@ const GLOW_LEVELS: usize = 6;
 const STATS_RING: usize = 3;
 /// Levels of the backdrop's blur (a 32nd of the picture's size at the last).
 const BLUR_LEVELS: usize = 5;
+
+/// The grids of spread.comp, each with cells twice the last one's size.
+const GRIDS: usize = 4;
+/// The squares it looks at: 4, 8, 16 and 32 buckets wide.
+const SQUARES: usize = 4;
+
+/// What spread.comp works in: the hits' variances over squares of each size
+/// (raw, then smoothed), and per grid the kernels' sums, their widths and
+/// numbers, and what they come to spread: the picture and the kernels alone
+/// (the finest grid's goes to Gpu's `dens`).
+#[derive(Default)]
+struct Spread {
+    raw: [GLuint; SQUARES],
+    var: [GLuint; SQUARES],
+    val: [GLuint; GRIDS],
+    wid: [GLuint; GRIDS],
+    dens: [GLuint; GRIDS],
+    sum: [GLuint; GRIDS],
+}
+
+/// A texture with one level, clamped at its edges.
+fn texture(gl: &Gl, fmt: GLenum, w: u32, h: u32, filter: GLint) -> GLuint {
+    let mut t = 0;
+    // SAFETY: plain calls on a current context; `t` outlives the call that fills it
+    unsafe {
+        gl.glCreateTextures(GL_TEXTURE_2D, 1, &mut t);
+        gl.glTextureStorage2D(t, 1, fmt, w as i32, h as i32);
+        gl.glTextureParameteri(t, GL_TEXTURE_MIN_FILTER, filter);
+        gl.glTextureParameteri(t, GL_TEXTURE_MAG_FILTER, filter);
+        gl.glTextureParameteri(t, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        gl.glTextureParameteri(t, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    t
+}
 
 /// One of the interface's cards on the GPU.
 struct Card {
@@ -178,6 +224,8 @@ struct Locs {
     mg_decay: GLint,
     mg_size: GLint,
     de: [[GLint; 3]; 2],
+    /// spread.comp's steps: u_size, u_k, u_de, u_last
+    sp: [[GLint; 4]; 5],
     fi: [GLint; 12],
     gl: [GLint; 7],
     /// u_rect, u_mode, u_alpha, u_dither, u_out, u_pic
@@ -210,6 +258,7 @@ pub struct Gpu {
     p_merge: GLuint,
     /// flam3's, and v2's (de.comp)
     p_de: [GLuint; 2],
+    p_spread: [GLuint; 5],
     p_finish: GLuint,
     p_glow: GLuint,
     p_present: GLuint,
@@ -228,6 +277,9 @@ pub struct Gpu {
     tiles: GLuint,
     /// per bucket after density estimation: rgb * t, t
     dens: GLuint,
+    spread: Spread,
+    /// no video memory for it: flam3's instead, until the next resize
+    no_spread: bool,
     out: GLuint,
     /// the picture with glow
     glowed: GLuint,
@@ -260,9 +312,9 @@ pub struct Gpu {
     vao: GLuint,
     queries: [[GLuint; 2]; QUERY_RING],
     query_frame: usize,
-    /// GPU milliseconds of the last measured iterate batch, and its dispatch count
-    pub last_ms: Option<(f32, u32)>,
-    query_dispatches: [u32; QUERY_RING],
+    /// GPU milliseconds of the last measured iterate batch, and its rounds
+    pub last_ms: Option<(f32, f32)>,
+    query_rounds: [f32; QUERY_RING],
     /// the other passes' timestamps, and which of them each frame made
     stamps: [[GLuint; STAMPS]; QUERY_RING],
     stamped: [u32; QUERY_RING],
@@ -282,6 +334,7 @@ const VARIATIONS: &str = include_str!("shaders/variations.glsl");
 const RESET: &str = include_str!("shaders/reset.comp");
 const MERGE: &str = include_str!("shaders/merge.comp");
 const DE: &str = include_str!("shaders/de.comp");
+const SPREAD: &str = include_str!("shaders/spread.comp");
 const FINISH: &str = include_str!("shaders/finish.comp");
 const GLOW: &str = include_str!("shaders/glow.comp");
 const PRESENT_VS: &str = include_str!("shaders/present.vert");
@@ -323,6 +376,11 @@ impl Gpu {
         let p_merge = gl.program("merge.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}{ext}{MERGE}"))])?;
         let de = |v2: &str| gl.program("de.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}#define DE_R {de_reach}\n{v2}{DE}"))]);
         let p_de = [de("")?, de("#define V2\n")?];
+        let sp = |step: u32| {
+            let src = format!("{hd}#define STEP {step}\n{SPREAD}");
+            gl.program("spread.comp", &[(GL_COMPUTE_SHADER, &src)])
+        };
+        let p_spread = [sp(0)?, sp(1)?, sp(2)?, sp(3)?, sp(4)?];
         let p_finish = gl.program("finish.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}{FINISH}"))])?;
         let p_glow = gl.program("glow.comp", &[(GL_COMPUTE_SHADER, &format!("{hd}{GLOW}"))])?;
         let p_present = gl.program(
@@ -338,6 +396,7 @@ impl Gpu {
             mg_decay: gl.uniform(p_merge, "u_decay"),
             mg_size: gl.uniform(p_merge, "u_size"),
             de: p_de.map(|p| ["u_size", "u_k", "u_de"].map(|n| gl.uniform(p, n))),
+            sp: p_spread.map(|p| ["u_size", "u_k", "u_de", "u_last"].map(|n| gl.uniform(p, n))),
             fi: fi_names.map(|n| gl.uniform(p_finish, n)),
             gl: ["u_mode", "u_size", "u_texel", "u_thresh", "u_strength", "u_cap", "u_dither"].map(|n| gl.uniform(p_glow, n)),
             pr: ["u_rect", "u_mode", "u_alpha", "u_dither", "u_out", "u_pic"].map(|n| gl.uniform(p_present, n)),
@@ -360,6 +419,7 @@ impl Gpu {
             p_reset,
             p_merge,
             p_de,
+            p_spread,
             p_finish,
             p_glow,
             p_present,
@@ -375,6 +435,8 @@ impl Gpu {
             acc: 0,
             tiles: 0,
             dens: 0,
+            spread: Spread::default(),
+            no_spread: false,
             out: 0,
             glowed: 0,
             glow_levels: Vec::new(),
@@ -396,7 +458,7 @@ impl Gpu {
             queries: [[0; 2]; QUERY_RING],
             query_frame: 0,
             last_ms: None,
-            query_dispatches: [0; QUERY_RING],
+            query_rounds: [0.0; QUERY_RING],
             stamps: [[0; STAMPS]; QUERY_RING],
             stamped: [0; QUERY_RING],
             stamp_frame: 0,
@@ -606,16 +668,7 @@ impl Gpu {
                 gl.glNamedBufferStorage(self.cpu[i], cn, std::ptr::null(), flags | GL_CLIENT_STORAGE_BIT);
                 self.cpu_ptr[i] = gl.glMapNamedBufferRange(self.cpu[i], 0, cn, flags) as *mut u32;
             }
-            let tex = |fmt: GLenum, w: u32, h: u32, filter: GLint| {
-                let mut t = 0;
-                gl.glCreateTextures(GL_TEXTURE_2D, 1, &mut t);
-                gl.glTextureStorage2D(t, 1, fmt, w as i32, h as i32);
-                gl.glTextureParameteri(t, GL_TEXTURE_MIN_FILTER, filter);
-                gl.glTextureParameteri(t, GL_TEXTURE_MAG_FILTER, filter);
-                gl.glTextureParameteri(t, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                gl.glTextureParameteri(t, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                t
-            };
+            let tex = |fmt: GLenum, w: u32, h: u32, filter: GLint| texture(gl, fmt, w, h, filter);
             self.acc = tex(GL_RGBA32F, bw, bh, GL_NEAREST);
             self.dens = tex(GL_RGBA32F, bw, bh, GL_NEAREST);
             self.out = tex(GL_RGBA16F, w, h, GL_LINEAR);
@@ -652,7 +705,7 @@ impl Gpu {
         self.has_frame = false;
         // the passes' times were another size's
         self.stamped = [0; QUERY_RING];
-        self.query_dispatches = [0; QUERY_RING];
+        self.query_rounds = [0.0; QUERY_RING];
         (self.rest_ms, self.round_ms) = Default::default();
         self.clear_hist();
         Ok(())
@@ -682,6 +735,7 @@ impl Gpu {
                 }
             }
         }
+        self.free_spread();
         self.glow_levels.clear();
         self.blur_levels.clear();
         (self.hist, self.cpu, self.cpu_ptr, self.acc, self.dens, self.out, self.glowed, self.out8) =
@@ -732,22 +786,24 @@ impl Gpu {
         };
     }
 
-    /// `dispatches` rounds of the chaos game: WALKERS x ITERS iterations each.
-    pub fn iterate(&mut self, dispatches: u32) {
+    /// `rounds` of the chaos game: WALKERS x ITERS iterations each, the last
+    /// one cut short for a part of one. Returns the iterations.
+    pub fn iterate(&mut self, rounds: f32) -> u64 {
+        let iters = (rounds * ITERS as f32).round() as u32;
         let gl = &self.gl;
         let q = self.query_frame % QUERY_RING;
         unsafe {
             gl.glQueryCounter(self.queries[q][0], GL_TIMESTAMP);
             let p = self.cur;
             gl.glUseProgram(p.prog);
-            gl.glProgramUniform1i(p.prog, p.iters, ITERS as i32);
             gl.glProgramUniform1i(p.prog, p.nsamples, self.nsamples as i32);
             gl.glProgramUniform2i(p.prog, p.size, self.bw as i32, self.bh as i32);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, self.samples);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, self.walk);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, self.aux);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, self.hist);
-            for _ in 0..dispatches {
+            for done in (0..iters).step_by(ITERS as usize) {
+                gl.glProgramUniform1i(p.prog, p.iters, (iters - done).min(ITERS) as i32);
                 gl.glProgramUniform1i(p.prog, p.sample0, self.sample_cursor as i32);
                 self.sample_cursor = self.sample_cursor.wrapping_add(7);
                 gl.glDispatchCompute(WALKERS / GROUP, 1, 1);
@@ -755,24 +811,25 @@ impl Gpu {
             }
             gl.glQueryCounter(self.queries[q][1], GL_TIMESTAMP);
         }
-        self.query_dispatches[q] = dispatches;
+        self.query_rounds[q] = iters as f32 / ITERS as f32;
         self.query_frame += 1;
         // the oldest query in the ring is (almost always) ready by now
         if self.query_frame >= QUERY_RING {
             let old = self.query_frame % QUERY_RING;
             let mut ready = 0;
             unsafe { gl.glGetQueryObjectiv(self.queries[old][1], GL_QUERY_RESULT_AVAILABLE, &mut ready) };
-            if ready != 0 && self.query_dispatches[old] > 0 {
+            if ready != 0 && self.query_rounds[old] > 0.0 {
                 let (mut t0, mut t1) = (0u64, 0u64);
                 unsafe {
                     gl.glGetQueryObjectui64v(self.queries[old][0], GL_QUERY_RESULT, &mut t0);
                     gl.glGetQueryObjectui64v(self.queries[old][1], GL_QUERY_RESULT, &mut t1);
                 }
-                let (ms, d) = (t1.saturating_sub(t0) as f32 * 1e-6, self.query_dispatches[old]);
+                let (ms, d) = (t1.saturating_sub(t0) as f32 * 1e-6, self.query_rounds[old]);
                 self.last_ms = Some((ms, d));
-                self.round_ms.add(ms / d as f32);
+                self.round_ms.add(ms / d);
             }
         }
+        iters as u64 * WALKERS as u64
     }
 
     /// Marks this point of the frame's passes on the GPU's clock.
@@ -832,7 +889,6 @@ impl Gpu {
                 gl.glCopyNamedBufferSubData(self.cpu[i], self.cpu_got, 0, 0, crate::cpu::Hist::sums(self.bw, self.bh) as isize);
             }
             gl.glUseProgram(self.p_merge);
-            gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 8, self.cpu_got);
             gl.glProgramUniform1i(self.p_merge, self.loc.mg_cpu, cpu.is_some() as i32);
             gl.glProgramUniform1f(self.p_merge, self.loc.mg_decay, decay);
             gl.glProgramUniform2i(self.p_merge, self.loc.mg_size, self.bw as i32, self.bh as i32);
@@ -857,9 +913,8 @@ impl Gpu {
         self.stamp(1);
     }
 
-    /// The finished frame: density estimation per bucket, flam3's spatial
-    /// filter down to pixels and its gamma (into `out`), then glow if on.
-    pub fn tone(&mut self, t: &Tone) {
+    /// flam3's density estimation, from acc into dens.
+    fn run_de(&self, t: &Tone) {
         let gl = &self.gl;
         let os = self.os as f32;
         unsafe {
@@ -877,7 +932,128 @@ impl Gpu {
             gl.glBindImageTexture(1, self.dens, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA32F);
             gl.glDispatchCompute(self.bw.div_ceil(16), self.bh.div_ceil(16), 1);
             gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        }
+    }
 
+    /// Allocates what spread.comp works in (classic and stills do without it).
+    /// False: no video memory for it.
+    fn make_spread(&mut self) -> bool {
+        if self.spread.dens[1] != 0 || self.no_spread {
+            return !self.no_spread;
+        }
+        let (gl, bw, bh) = (&self.gl, self.bw, self.bh);
+        let mut s = Spread::default();
+        // SAFETY: plain calls on a current context
+        let e = unsafe {
+            gl.glGetError();
+            for i in 0..SQUARES {
+                // (whole tiles of 32 buckets)
+                let (vw, vh) = (bw.div_ceil(32) * (8 >> i), bh.div_ceil(32) * (8 >> i));
+                s.raw[i] = texture(gl, GL_RG32F, vw, vh, GL_LINEAR);
+                s.var[i] = texture(gl, GL_RG32F, vw, vh, GL_LINEAR);
+            }
+            for g in 0..GRIDS {
+                let (gw, gh) = (bw.div_ceil(1 << g), bh.div_ceil(1 << g));
+                s.val[g] = texture(gl, GL_RGBA16F, gw, gh, GL_NEAREST);
+                s.wid[g] = texture(gl, GL_RG16F, gw, gh, GL_NEAREST);
+                if g > 0 {
+                    s.dens[g] = texture(gl, GL_RGBA16F, gw, gh, GL_LINEAR);
+                    s.sum[g] = texture(gl, GL_R16F, gw, gh, GL_LINEAR);
+                }
+            }
+            gl.glGetError()
+        };
+        self.spread = s;
+        if e != 0 {
+            self.free_spread();
+            self.no_spread = true;
+        }
+        e == 0
+    }
+
+    fn free_spread(&mut self) {
+        let s = std::mem::take(&mut self.spread);
+        for t in s.raw.iter().chain(&s.var).chain(&s.val).chain(&s.wid).chain(&s.dens).chain(&s.sum) {
+            // SAFETY: names made by make_spread, or 0 (which GL ignores)
+            unsafe { self.gl.glDeleteTextures(1, t) };
+        }
+        self.no_spread = false;
+    }
+
+    /// v2's density estimation (spread.comp), from acc into dens.
+    fn run_spread(&self, t: &Tone) {
+        let (gl, s, os) = (&self.gl, &self.spread, self.os as f32);
+        let size = |g: usize| (self.bw.div_ceil(1 << g), self.bh.div_ceil(1 << g));
+        unsafe {
+            let image = |i: usize, t: GLuint, fmt: GLenum| gl.glBindImageTexture(i as u32, t, 0, 0, 0, GL_WRITE_ONLY, fmt);
+            let (p, l) = (self.p_spread[0], &self.loc.sp[0]);
+            gl.glUseProgram(p);
+            gl.glProgramUniform2i(p, l[0], self.bw as i32, self.bh as i32);
+            gl.glBindTextureUnit(0, self.acc);
+            for i in 0..SQUARES {
+                image(i, s.raw[i], GL_RG32F);
+            }
+            gl.glDispatchCompute(self.bw.div_ceil(32), self.bh.div_ceil(32), 1);
+            gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            let (p, l) = (self.p_spread[1], &self.loc.sp[1]);
+            gl.glUseProgram(p);
+            for i in 0..SQUARES {
+                let (vw, vh) = (self.bw.div_ceil(32) * (8 >> i), self.bh.div_ceil(32) * (8 >> i));
+                gl.glProgramUniform2i(p, l[0], vw as i32, vh as i32);
+                gl.glBindTextureUnit(0, s.raw[i]);
+                image(0, s.var[i], GL_RG32F);
+                gl.glDispatchCompute(vw.div_ceil(16), vh.div_ceil(16), 1);
+            }
+            gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            let (p, l) = (self.p_spread[2], &self.loc.sp[2]);
+            gl.glUseProgram(p);
+            gl.glProgramUniform2i(p, l[0], self.bw as i32, self.bh as i32);
+            gl.glProgramUniform2f(p, l[1], t.brightness * 268.0 / 256.0, t.density);
+            let cmax = (t.de_radius * os + 1.0).min(self.de_reach as f32 + 1.0);
+            gl.glProgramUniform4f(p, l[2], cmax, t.de_min * os + 1.0, t.de_curve.max(0.01), 0.0);
+            gl.glBindTextureUnit(0, self.acc);
+            for i in 0..SQUARES {
+                gl.glBindTextureUnit(1 + i as u32, s.var[i]);
+            }
+            for g in 0..GRIDS {
+                image(g, s.val[g], GL_RGBA16F);
+                image(GRIDS + g, s.wid[g], GL_RG16F);
+            }
+            gl.glDispatchCompute(self.bw.div_ceil(16), self.bh.div_ceil(16), 1);
+            gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, self.knorm);
+            // from the coarsest grid up to the buckets
+            for g in (0..GRIDS).rev() {
+                let i = if g > 0 { 3 } else { 4 };
+                let (p, l, (w, h)) = (self.p_spread[i], &self.loc.sp[i], size(g));
+                gl.glUseProgram(p);
+                gl.glProgramUniform2i(p, l[0], w as i32, h as i32);
+                gl.glProgramUniform1i(p, l[3], (g == GRIDS - 1) as i32);
+                gl.glBindTextureUnit(1, s.val[g]);
+                gl.glBindTextureUnit(2, s.wid[g]);
+                if g < GRIDS - 1 {
+                    gl.glBindTextureUnit(3, s.dens[g + 1]);
+                    gl.glBindTextureUnit(4, s.sum[g + 1]);
+                }
+                if g > 0 {
+                    image(0, s.dens[g], GL_RGBA16F);
+                    image(1, s.sum[g], GL_R16F);
+                } else {
+                    image(0, self.dens, GL_RGBA32F);
+                }
+                gl.glDispatchCompute(w.div_ceil(16), h.div_ceil(16), 1);
+                gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            }
+        }
+    }
+
+    /// The finished frame: density estimation per bucket, flam3's spatial
+    /// filter down to pixels and its gamma (into `out`), then glow if on.
+    pub fn tone(&mut self, t: &Tone) {
+        if self.dither && t.de_radius > 0.0 && self.make_spread() {
+            self.run_spread(t);
+        } else {
+            self.run_de(t);
         }
         self.stamp(2);
         let gl = &self.gl;
@@ -1194,4 +1370,46 @@ pub fn spatial_filter(os: u32, radius: f32) -> (usize, [f32; 32]) {
         *v = (*v as f64 / sum) as f32;
     }
     (width, k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame loop against a pretend GPU: a round costs `cost(frame)` ms, a
+    /// batch 0.05 ms more, and now and then another program takes its time.
+    /// Times come three frames late, as from the query ring. Returns each
+    /// frame's (rounds, ms of iterate and `rest`).
+    fn run(frames: usize, budget: f32, rest: f32, cost: impl Fn(usize) -> f32) -> Vec<(f32, f32)> {
+        let (mut per, mut others) = (Recent::default(), Recent::default());
+        let (mut now, mut out, mut late) = (2.0, Vec::new(), std::collections::VecDeque::new());
+        for f in 0..frames {
+            let ms = 0.05 + cost(f) * now;
+            out.push((now, ms + rest));
+            late.push_back((ms * if f % 7 == 3 { 2.5 } else { 1.0 } / now, rest));
+            if late.len() > 3 {
+                let (p, r) = late.pop_front().unwrap();
+                per.add(p);
+                others.add(r);
+                now = next_rounds(now, per.median().unwrap(), others.median().unwrap(), budget, 256.0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_budget_settles_and_recovers_after_a_heavy_sheep() {
+        for (budget, rest) in [(14.2, 1.5), (7.0, 1.5), (2.7, 1.5), (5.9, 1.0)] {
+            // a sheep six times as heavy from frame 100 to 200
+            let v = run(300, budget, rest, |f| if (100..200).contains(&f) { 3.0 } else { 0.5 });
+            for (from, to) in [(25, 100), (112, 200), (225, 300)] {
+                for (f, x) in v[from..to].iter().enumerate() {
+                    assert!((x.1 - budget).abs() < 0.03 * budget, "budget {budget}: {:.2} ms at frame {}", x.1, from + f);
+                }
+            }
+        }
+        // no room at all: the least work, not none
+        let v = run(60, 1.0, 1.5, |_| 0.5);
+        assert!((v[59].0 - LEAST_ROUND).abs() < 1e-3);
+    }
 }
