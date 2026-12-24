@@ -201,12 +201,22 @@ impl Walk {
     }
 }
 
-/// A histogram: w * h * (r, g, b, count).
+/// A histogram as merge.comp reads it: per bucket the low 16 bits of its r,
+/// g, b and count sums in one u64; then per bucket their carries, the same
+/// way; then per 16 x 16 tile whether it was touched, and whether anything in
+/// it carried (a u32 each), so that the GPU fetches little else over the bus.
 #[derive(Clone, Copy)]
 pub struct Hist {
     pub ptr: *mut u32,
     pub w: u32,
     pub h: u32,
+}
+
+impl Hist {
+    /// The bytes it takes.
+    pub fn bytes(w: u32, h: u32) -> usize {
+        w as usize * h as usize * 16 + w.div_ceil(16) as usize * h.div_ceil(16) as usize * 8
+    }
 }
 unsafe impl Send for Hist {}
 unsafe impl Sync for Hist {}
@@ -402,7 +412,10 @@ fn view<const P: u8>(t: &Table, x: F8, y: F8, z: F8, plot: M8, rng: &mut Rng8) -
 /// `n` steps of the walkers in `wk` with table `t`, plotting into `h`.
 #[inline(never)]
 fn run<const P: u8>(t: &Table, wk: &mut [Walk; GROUPS], rng: &mut Rng8, h: Hist, n: usize) {
-    let hist = h.ptr as *const AtomicU32;
+    let buckets = h.w as usize * h.h as usize;
+    let tiles = h.w.div_ceil(16) as usize * h.h.div_ceil(16) as usize;
+    let hist = h.ptr as *const AtomicU64;
+    let touched = unsafe { h.ptr.add(buckets * 4) } as *const AtomicU32;
     let (wf, hf) = (F8::splat(h.w as f32), F8::splat(h.h as f32));
     let cam = t.cam.map(F8::splat);
     for _ in 0..n {
@@ -419,7 +432,15 @@ fn run<const P: u8>(t: &Table, wk: &mut [Walk; GROUPS], rng: &mut Rng8, h: Hist,
             if bits == 0 {
                 continue;
             }
-            let idx = (sy.to_i8().mul_lo(I8::splat(h.w as i32)) + sx.to_i8()).to_array();
+            let (px, py) = (sx.to_i8(), sy.to_i8());
+            let idx = (py.mul_lo(I8::splat(h.w as i32)) + px).to_array();
+            let tile = (py.shr::<4>().mul_lo(I8::splat(h.w.div_ceil(16) as i32)) + px.shr::<4>()).to_array();
+            // the buckets are scattered: fetched together, not one add after another
+            for (l, &i) in idx.iter().enumerate() {
+                if bits >> l & 1 != 0 {
+                    unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(hist.add(i as usize) as *const i8) };
+                }
+            }
             let ci = match &t.pal_fine {
                 Some(_) => (fc * 4096.0).to_i8().max(I8::zero()).min(I8::splat(4095)).to_array(),
                 None => (fc * 256.0).to_i8().max(I8::zero()).min(I8::splat(255)).to_array(),
@@ -431,17 +452,21 @@ fn run<const P: u8>(t: &Table, wk: &mut [Walk; GROUPS], rng: &mut Rng8, h: Hist,
                     Some(f) => f[ci[l] as usize],
                     None => t.pal[ci[l] as usize],
                 };
-                let i = idx[l] as usize * 4;
-                // racy read-modify-write: a rare lost hit is invisible, a locked add costs more
+                let (i, col) = (idx[l] as usize, col as u64);
+                let add = (col & 0xff) | (col & 0xff00) << 8 | (col & 0xff_0000) << 16 | 1 << 48;
                 unsafe {
-                    let b = &*hist.add(i);
-                    b.store(b.load(Relaxed).wrapping_add(col & 255), Relaxed);
-                    let b = &*hist.add(i + 1);
-                    b.store(b.load(Relaxed).wrapping_add((col >> 8) & 255), Relaxed);
-                    let b = &*hist.add(i + 2);
-                    b.store(b.load(Relaxed).wrapping_add((col >> 16) & 255), Relaxed);
-                    let b = &*hist.add(i + 3);
-                    b.store(b.load(Relaxed).wrapping_add(1), Relaxed);
+                    let t = &*touched.add(tile[l] as usize);
+                    if t.load(Relaxed) == 0 {
+                        t.store(1, Relaxed);
+                    }
+                    let old = (*hist.add(i)).fetch_add(add, Relaxed);
+                    let new = old.wrapping_add(add);
+                    // the carries out of bits 15, 31, 47 and 63 (once in 257 points or more)
+                    let carry = ((old ^ add ^ new) >> 16 & 0x1_0001_0001) | ((new < old) as u64) << 48;
+                    if carry != 0 {
+                        (*hist.add(buckets + i)).fetch_add(carry, Relaxed);
+                        (*touched.add(tiles + tile[l] as usize)).store(1, Relaxed);
+                    }
                 }
             }
         }

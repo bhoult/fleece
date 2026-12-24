@@ -535,7 +535,7 @@ impl App {
             if d > 0 && ms > 0.0 {
                 let per = ms / d as f32;
                 let rest = self.r.gpu.rest_ms.unwrap_or(1.5);
-                let target = (self.period * 1000.0) as f32 * self.budget - rest;
+                let target = (self.period * 1000.0) as f32 * std::env::var("FLEECE_BUDGET").ok().and_then(|b| b.parse().ok()).unwrap_or(self.budget) - rest;
                 let want = (target / per).clamp(1.0, self.max_dispatches as f32);
                 // the measurement is a few frames old: up a third of the way,
                 // down (a frame about to be missed) faster

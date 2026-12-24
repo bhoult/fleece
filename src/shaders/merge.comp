@@ -8,7 +8,9 @@ layout(std430, binding = 3) readonly buffer Hist { uvec2 hist[]; };
 #else
 layout(std430, binding = 3) readonly buffer Hist { uvec4 hist[]; };
 #endif
-layout(std430, binding = 4) buffer Cpu { uvec4 cpu[]; };
+// the CPU's, in system memory: the same two words a bucket, then per tile
+// whether it was touched, then per tile whether anything in it carried
+layout(std430, binding = 4) buffer Cpu { uvec2 cpu[]; };
 layout(rgba32f, binding = 0) uniform image2D acc;
 uniform int u_cpu;
 uniform float u_decay;
@@ -17,27 +19,36 @@ uniform ivec2 u_size;
 // ones: none is lit), from which de.comp knows how far its kernels reach
 layout(std430, binding = 7) writeonly buffer Tiles { uint fewest[]; };
 shared uint sfew;
+// whether this tile of the CPU's was touched, and carried
+shared uvec2 scpu;
+
+// the r, g, b and count sums from their low 16 bits and their carries
+uvec4 exact(uvec2 l, uvec2 h) {
+    uvec4 lo = uvec4(l.x & 0xffffu, l.x >> 16, l.y & 0xffffu, l.y >> 16);
+    uvec4 hi = uvec4(h.x & 0xffffu, h.x >> 16, h.y & 0xffffu, h.y >> 16);
+    // each carry also added 1 to the sum above it
+    return lo + (hi << 16) - uvec4(0u, hi.xyz);
+}
 
 // bucket p's new sums, stored; its hits
 float bucket(ivec2 p) {
     uint i = uint(p.y * u_size.x + p.x);
 #ifdef HIST64
-    uvec2 l = hist[i], h = hist[uint(u_size.x * u_size.y) + i];
-    uvec4 lo = uvec4(l.x & 0xffffu, l.x >> 16, l.y & 0xffffu, l.y >> 16);
-    uvec4 hi = uvec4(h.x & 0xffffu, h.x >> 16, h.y & 0xffffu, h.y >> 16);
-    // each carry also added 1 to the sum above it
-    vec4 v = vec4(lo + (hi << 16) - uvec4(0u, hi.xyz));
+    vec4 v = vec4(exact(hist[i], hist[uint(u_size.x * u_size.y) + i]));
 #else
     vec4 v = vec4(hist[i]);
 #endif
-    if (u_cpu != 0) {
-        // the workers' next histogram is this one: cleared where they wrote
-        // (all of it is system memory, slow to write over the bus)
-        uvec4 c = cpu[i];
-        if (c.w != 0u) {
-            v += vec4(c);
-            cpu[i] = uvec4(0u);
+    if (scpu.x != 0u) {
+        // the workers' next histogram is this one: read and cleared only
+        // where they wrote (the bus is slow)
+        uvec2 l = cpu[i], h = uvec2(0u);
+        if (l != uvec2(0u)) cpu[i] = uvec2(0u);
+        if (scpu.y != 0u) {
+            uint j = uint(u_size.x * u_size.y) + i;
+            h = cpu[j];
+            if (h != uvec2(0u)) cpu[j] = uvec2(0u);
         }
+        v += vec4(exact(l, h));
     }
     if (u_decay > 0.0) v += u_decay * imageLoad(acc, p);
     imageStore(acc, p, v);
@@ -45,7 +56,18 @@ float bucket(ivec2 p) {
 }
 
 void main() {
-    if (gl_LocalInvocationIndex == 0u) sfew = 0xffffffffu;
+    if (gl_LocalInvocationIndex == 0u) {
+        sfew = 0xffffffffu;
+        scpu = uvec2(0u);
+        if (u_cpu != 0) {
+            uint n = gl_NumWorkGroups.x * gl_NumWorkGroups.y, t = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+            // (two u32 to an element)
+            uint a = 2u * 2u * uint(u_size.x * u_size.y) + t, b = a + n;
+            scpu = uvec2(cpu[a / 2u][a & 1u], cpu[b / 2u][b & 1u]);
+            if (scpu.x != 0u) cpu[a / 2u][a & 1u] = 0u;
+            if (scpu.y != 0u) cpu[b / 2u][b & 1u] = 0u;
+        }
+    }
     barrier();
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x < u_size.x && p.y < u_size.y) {

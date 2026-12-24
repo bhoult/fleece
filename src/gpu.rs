@@ -571,10 +571,11 @@ impl Gpu {
             let t = bw.div_ceil(16) as isize * bh.div_ceil(16) as isize * 4;
             gl.glNamedBufferStorage(self.tiles, t, std::ptr::null(), 0);
             let flags = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+            let cn = crate::cpu::Hist::bytes(bw, bh) as isize;
             gl.glCreateBuffers(2, self.cpu.as_mut_ptr());
             for i in 0..2 {
-                gl.glNamedBufferStorage(self.cpu[i], n, std::ptr::null(), flags | GL_CLIENT_STORAGE_BIT);
-                self.cpu_ptr[i] = gl.glMapNamedBufferRange(self.cpu[i], 0, n, flags) as *mut u32;
+                gl.glNamedBufferStorage(self.cpu[i], cn, std::ptr::null(), flags | GL_CLIENT_STORAGE_BIT);
+                self.cpu_ptr[i] = gl.glMapNamedBufferRange(self.cpu[i], 0, cn, flags) as *mut u32;
             }
             let tex = |fmt: GLenum, w: u32, h: u32, filter: GLint| {
                 let mut t = 0;
@@ -610,7 +611,7 @@ impl Gpu {
                 });
             }
             for i in 0..2 {
-                std::ptr::write_bytes(self.cpu_ptr[i] as *mut u8, 0, n as usize);
+                std::ptr::write_bytes(self.cpu_ptr[i] as *mut u8, 0, cn as usize);
             }
             // new storage holds whatever the memory held (a frame blend reads
             // acc from the start, and a NaN in it would stay for good)
@@ -658,9 +659,9 @@ impl Gpu {
         (self.w, self.h, self.bw, self.bh) = (0, 0, 0, 0);
     }
 
-    /// The CPU histogram `i` (bw * bh * 4 u32: r, g, b, count) for the workers.
-    pub fn cpu_hist(&self, i: usize) -> (*mut u32, usize) {
-        (self.cpu_ptr[i], self.bw as usize * self.bh as usize * 4)
+    /// The CPU histogram `i` for the workers.
+    pub fn cpu_hist(&self, i: usize) -> crate::cpu::Hist {
+        crate::cpu::Hist { ptr: self.cpu_ptr[i], w: self.bw, h: self.bh }
     }
 
     /// Blocks until the GPU has finished reading and clearing CPU histogram `i`.
@@ -835,7 +836,7 @@ impl Gpu {
             gl.glProgramUniform2f(self.p_de, l[1], t.brightness * 268.0 / 256.0, t.density);
             // flam3 scales the kernels by the supersampling; the gather reaches de_reach
             let cmax = if t.de_radius > 0.0 { (t.de_radius * os + 1.0).min(self.de_reach as f32 + 1.0) } else { 0.0 };
-            gl.glProgramUniform4f(self.p_de, l[2], cmax, t.de_min * os + 1.0, t.de_curve.max(0.01), 0.0);
+            gl.glProgramUniform4f(self.p_de, l[2], cmax, t.de_min * os + 1.0, t.de_curve.max(0.01), std::env::var_os("FLEECE_DEX").is_some() as i32 as f32);
             gl.glBindTextureUnit(0, self.acc);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, self.knorm);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, self.tiles);

@@ -4,7 +4,7 @@
 //! finished frame's two histograms are merged, tone-mapped and shown while
 //! the GPU starts on the new one. The picture is one frame behind.
 
-use crate::cpu::{self, Hist, Job, Pool};
+use crate::cpu::{self, Job, Pool};
 use crate::gpu::{Gpu, ITERS, Tone, WALKERS};
 use crate::sample::Sample;
 use std::time::Instant;
@@ -82,11 +82,10 @@ impl Renderer {
             if self.use_cpu {
                 let i = self.cur ^ 1;
                 self.gpu.wait_cpu_hist(i);
-                let (ptr, _) = self.gpu.cpu_hist(i);
                 let job = Job {
                     epoch: self.epoch,
                     tables: samples.iter().map(cpu::Table::new).collect(),
-                    hist: Hist { ptr, w: self.gpu.bw, h: self.gpu.bh },
+                    hist: self.gpu.cpu_hist(i),
                     reset,
                 };
                 pool.publish(Some(job));
