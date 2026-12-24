@@ -652,6 +652,7 @@ impl Gpu {
         self.has_frame = false;
         // the passes' times were another size's
         self.stamped = [0; QUERY_RING];
+        self.query_dispatches = [0; QUERY_RING];
         (self.rest_ms, self.round_ms) = Default::default();
         self.clear_hist();
         Ok(())

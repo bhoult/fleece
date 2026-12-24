@@ -565,16 +565,22 @@ impl Pool {
         self.shared.wake.notify_all();
     }
 
+    /// Whether every worker has moved on to `epoch` or later (or sleeps): none
+    /// writes to an earlier job's histogram any more.
+    pub fn passed(&self, epoch: u64) -> bool {
+        self.shared.seen.iter().all(|s| s.load(Acquire) >= epoch)
+    }
+
     /// Waits (at most 2 ms) for the workers to move on to `epoch`; returns
     /// the iterations reported for `epoch - 1`. On a loaded machine a worker
     /// can be descheduled for tens of milliseconds; the frame does not wait
-    /// for it: the rest of its batch (a few thousand points) lands in the
-    /// histogram's next use and its count is dropped.
+    /// for it: the histogram it is still in is merged once it is out
+    /// (`passed`), and the count of its batch is dropped.
     pub fn switched(&self, epoch: u64) -> u64 {
         let sh = &self.shared;
         let t0 = std::time::Instant::now();
         let limit = self.patience.load(Relaxed);
-        while !sh.seen.iter().all(|s| s.load(Acquire) >= epoch) && (t0.elapsed().as_micros() as u64) < limit {
+        while !self.passed(epoch) && (t0.elapsed().as_micros() as u64) < limit {
             std::hint::spin_loop();
             std::thread::yield_now();
         }
