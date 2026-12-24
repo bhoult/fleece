@@ -1137,11 +1137,13 @@ struct Drum {
     f: Svf,
     f2: Svf,
     noise: Noise,
-    /// a recorded hit's zones, and its level (a choke fades it) and the
-    /// level's step a sample
+    /// a recorded hit's zones
     sm: Sampler,
+    /// its level (a choke fades a recorded one, giving way either), the
+    /// level's step a sample, and whether it is giving way
     sg: f32,
     sgc: f32,
+    going: bool,
 }
 
 const DRUMV: Drum = Drum {
@@ -1168,6 +1170,7 @@ const DRUMV: Drum = Drum {
     sm: SAMPLER,
     sg: 1.0,
     sgc: 1.0,
+    going: false,
 };
 
 impl Drum {
@@ -1210,6 +1213,13 @@ impl Drum {
         self.tc = t60(0.012);
         self.nc = t60(0.012);
         self.sgc = t60(0.012);
+    }
+
+    /// Gives way to a new hit, the pool full: faded over some 30 ms (cut
+    /// short it clicked, as loud as it still rang).
+    fn give_way(&mut self) {
+        self.going = true;
+        self.sgc = self.sgc.min(t60(0.03));
     }
 
     fn render(&mut self, buf: &mut [[f32; 2]], bank: Option<&Bank>) {
@@ -1287,11 +1297,12 @@ impl Drum {
             if p.drive > 0.0 {
                 x = soft(x * (1.0 + p.drive));
             }
-            o[0] += x * g;
-            o[1] += x * g;
+            self.sg *= self.sgc;
+            o[0] += x * g * self.sg;
+            o[1] += x * g * self.sg;
             self.t += 1;
         }
-        if self.ta <= 1e-5 && self.na <= 1e-5 && self.t >= clap_end {
+        if (self.ta <= 1e-5 && self.na <= 1e-5 && self.t >= clap_end) || self.sg < 1e-4 {
             self.on = false;
         }
     }
@@ -1559,6 +1570,11 @@ struct Master {
     /// one-pole each, and their filters' state (left, right)
     lo_g: f32,
     hi_g: f32,
+    /// the tilt and the low-pass as they glide to a new piece's
+    tilt_s: [f32; 2],
+    lp_s: f32,
+    /// the low-pass comes in with this sample
+    lp_in: bool,
     lo_z: [f32; 2],
     hi_z: [f32; 2],
     /// the optimiser's on the tilt (dB, added to the genre's)
@@ -1593,6 +1609,9 @@ impl Master {
             lim: Limiter::new(0.89),
             lo_g: 1.0,
             hi_g: 1.0,
+            tilt_s: [1.0; 2],
+            lp_s: 20000.0,
+            lp_in: false,
             lo_z: [0.0; 2],
             hi_z: [0.0; 2],
             tilt_add: (0.0, 0.0),
@@ -1609,22 +1628,45 @@ impl Master {
 
     fn set_lp(&mut self, hz: f32) {
         self.lp = hz;
-        for f in self.f.iter_mut() {
-            f.set(hz, 0.05);
+    }
+
+    /// The tilt and the low-pass on their way, once a block: at once before
+    /// the first sample, else over some 50 ms (a new piece's, set under what
+    /// the last one leaves ringing, clicked).
+    fn glide(&mut self, n: usize) {
+        let k = if self.lim.n == 0 { 1.0 } else { n as f32 / (0.05 * SR) };
+        for (x, to) in self.tilt_s.iter_mut().zip([self.lo_g, self.hi_g]) {
+            *x = if (to - *x).abs() < 1e-4 { to } else { *x + (to - *x) * k };
+        }
+        if self.lp_s != self.lp || self.lim.n == 0 {
+            let was = self.lp_s;
+            self.lp_s = if (self.lp - was).abs() < 1.0 { self.lp } else { was + (self.lp - was) * k };
+            self.lp_in = was >= 19000.0 && self.lp_s < 19000.0 && self.lim.n > 0;
+            for f in self.f.iter_mut() {
+                f.set(self.lp_s, 0.05);
+            }
         }
     }
 
     #[inline]
     fn tick(&mut self, mut l: f32, mut r: f32) -> (f32, f32) {
-        if self.lp < 19000.0 {
+        if self.lp_s < 19000.0 {
+            if self.lp_in {
+                // it all but follows its input there: from it, not stale state
+                self.lp_in = false;
+                for (f, x) in self.f.iter_mut().zip([l, r]) {
+                    (f.ic1, f.ic2) = (0.0, x);
+                }
+            }
             l = self.f[0].lp(l);
             r = self.f[1].lp(r);
         }
-        if self.lo_g != 1.0 || self.hi_g != 1.0 {
+        let [lo_g, hi_g] = self.tilt_s;
+        if lo_g != 1.0 || hi_g != 1.0 {
             let mut shelf = |x: f32, k: usize| {
                 self.lo_z[k] += (x - self.lo_z[k]) * TILT_LO;
                 self.hi_z[k] += (x - self.hi_z[k]) * TILT_HI;
-                x + (self.lo_g - 1.0) * self.lo_z[k] + (self.hi_g - 1.0) * (x - self.hi_z[k])
+                x + (lo_g - 1.0) * self.lo_z[k] + (hi_g - 1.0) * (x - self.hi_z[k])
             };
             l = shelf(l, 0);
             r = shelf(r, 1);
@@ -1659,6 +1701,13 @@ impl Master {
         };
         let (l, r) = self.lim.tick(knee(yl), knee(yr));
         (l.clamp(-0.944, 0.944), r.clamp(-0.944, 0.944))
+    }
+
+    /// Starts the leveller where its gain is `agc`, as if the music so far
+    /// had asked for it.
+    fn settle(&mut self, agc: f32) {
+        self.agc = agc.clamp(0.5, self.lmax);
+        self.ms = (self.target * self.agc.powf(-1.0 / self.lk)).powi(2);
     }
 
     /// The leveller, once a block.
@@ -1910,7 +1959,16 @@ struct Channel {
     /// the optimiser's level on it, and its spread on the pan (1: as written)
     trim: f32,
     spread: f32,
+    /// the pan, the width, the chorus, the double (whether, and its share),
+    /// the sends and the ducking as they glide to the ones above, some 13 ms: a new piece
+    /// sets them under what the last one leaves ringing, which clicked; at
+    /// once after a silence (`sounding`: whether the last block sounded)
+    at: [f32; 9],
+    sounding: bool,
 }
+
+/// Places over a channel's drums for those giving way to new ones.
+const SPARE_DRUMS: usize = 3;
 
 /// The chorus's line (21 ms), its delay and swing (s), and the swing's rate (Hz).
 const CHORUS_LEN: usize = 1024;
@@ -1939,7 +1997,7 @@ impl Channel {
             voices: vec![VOICE; voices],
             mono: false,
             drums: Vec::new(),
-            dv: vec![DRUMV; drums],
+            dv: vec![DRUMV; if drums > 0 { drums + SPARE_DRUMS } else { 0 }],
             gain: 0.0,
             gain_s: 0.0,
             pan: 0.0,
@@ -1971,7 +2029,15 @@ impl Channel {
             dph: [0.0, 0.37],
             trim: 1.0,
             spread: 1.0,
+            at: [0.0; 9],
+            sounding: false,
         }
+    }
+
+    /// What `at` glides to.
+    fn aims(&self) -> [f32; 9] {
+        let doubled = if self.double > 0.0 { 1.0 } else { 0.0 };
+        [self.pan * self.spread, self.width, self.chorus, doubled, self.double, self.rev, self.dly, self.rev2, self.duck]
     }
 
     /// Renders the block into `buf`; whether anything sounded. (The swell
@@ -2007,11 +2073,15 @@ impl Channel {
             }
         }
         let p = self.drums[(kind as usize).min(self.drums.len() - 1)];
-        let i = self
-            .dv
-            .iter()
-            .position(|d| !d.on)
-            .unwrap_or_else(|| (0..self.dv.len()).max_by_key(|&i| self.dv[i].t).unwrap_or(0));
+        // the pool full: its oldest gives way, fading in one of the spare places
+        let ringing = |d: &&mut Drum| d.on && !d.going;
+        if self.dv.iter_mut().filter(ringing).count() + SPARE_DRUMS >= self.dv.len()
+            && let Some(d) = self.dv.iter_mut().filter(ringing).max_by_key(|d| d.t)
+        {
+            d.give_way();
+        }
+        let quietest = |dv: &[Drum]| (0..dv.len()).filter(|&i| dv[i].going).min_by(|&a, &b| dv[a].sg.total_cmp(&dv[b].sg));
+        let i = self.dv.iter().position(|d| !d.on).or_else(|| quietest(&self.dv)).unwrap_or(0);
         let k = (kind as usize).min(7);
         self.dv[i].start(&p, kind, vel, seed, bank, self.rr[k]);
         self.rr[k] = self.rr[k].wrapping_add(1);
@@ -2026,7 +2096,9 @@ impl Channel {
         }
     }
 
-    /// The channel filter, then into the buses.
+    /// The channel filter, then into the buses. What glides is stepped once
+    /// a block and drawn straight between (a twentieth of a ringing sound's
+    /// level at once is a click).
     fn mix(&mut self, n: usize, sc: &[f32], dry: &mut [[f32; 2]], rs: &mut [f32], ds: &mut [f32], r2s: &mut [f32]) {
         self.lp_s += (self.lp - self.lp_s) * 0.03;
         let on = self.lp_s < 19000.0;
@@ -2039,6 +2111,21 @@ impl Channel {
             }
         }
         self.filtering = on;
+        let aims = self.aims();
+        let from = self.at;
+        for (x, to) in self.at.iter_mut().zip(aims) {
+            *x += (to - *x) * 0.05;
+            // (a float's last steps would never arrive)
+            if !self.sounding || (to - *x).abs() < 1e-4 {
+                *x = to;
+            }
+        }
+        let from = if self.sounding { from } else { self.at };
+        let step: [f32; 9] = std::array::from_fn(|k| (self.at[k] - from[k]) / n as f32);
+        // value `k` of `at` at sample `i`
+        let at = |k: usize, i: usize| from[k] + step[k] * (i + 1) as f32;
+        let on_now = |k: usize| from[k] > 0.0 || self.at[k] > 0.0;
+        let (chorused, doubled) = (on_now(2), on_now(3));
         if on {
             for f in self.filt.iter_mut() {
                 f.set(self.lp_s, 0.1);
@@ -2048,20 +2135,20 @@ impl Channel {
                 o[1] = self.filt[1].lp(o[1]);
             }
         }
-        if self.width != 1.0 {
-            for o in self.buf[..n].iter_mut() {
-                let (m, d) = (0.5 * (o[0] + o[1]), 0.5 * (o[0] - o[1]) * self.width);
+        if from[1] != 1.0 || self.at[1] != 1.0 {
+            for (i, o) in self.buf[..n].iter_mut().enumerate() {
+                let (m, d) = (0.5 * (o[0] + o[1]), 0.5 * (o[0] - o[1]) * at(1, i));
                 *o = [m + d, m - d];
             }
         }
-        if self.chorus > 0.0 {
-            let chorus = self.chorus;
+        if chorused {
             if self.cline.is_empty() {
                 self.cline = vec![0.0; CHORUS_LEN];
             }
-            // the dry a little down, so it is no louder for the copies
-            let dry = 1.0 / (1.0 + 0.5 * chorus);
-            for o in self.buf[..n].iter_mut() {
+            for (i, o) in self.buf[..n].iter_mut().enumerate() {
+                let chorus = at(2, i);
+                // the dry a little down, so it is no louder for the copies
+                let dry = 1.0 / (1.0 + 0.5 * chorus);
                 self.cline[self.cw] = 0.5 * (o[0] + o[1]);
                 self.cph = wrap(self.cph + CHORUS_RATE / SR);
                 let l = tap(&self.cline, self.cw, CHORUS_DELAY + CHORUS_DEPTH * sin01(self.cph));
@@ -2070,38 +2157,42 @@ impl Channel {
                 self.cw = (self.cw + 1) % CHORUS_LEN;
             }
         }
-        if self.double > 0.0 {
+        if doubled {
             if self.dline.is_empty() {
                 self.dline = vec![0.0; CHORUS_LEN];
             }
-            for o in self.buf[..n].iter_mut() {
+            for (i, o) in self.buf[..n].iter_mut().enumerate() {
+                let (doubled, share) = (at(3, i), at(4, i));
                 let m = 0.5 * (o[0] + o[1]);
                 self.dline[self.dw] = m;
                 self.dph = [wrap(self.dph[0] + DOUBLE_RATES[0] / SR), wrap(self.dph[1] + DOUBLE_RATES[1] / SR)];
                 let late = DOUBLE_DELAY + DOUBLE_DEPTH * 0.5 * (sin01(self.dph[0]) + sin01(self.dph[1]));
                 let take = tap(&self.dline, self.dw, late);
-                *o = [m, m + (take - m) * self.double];
+                let two = [m, m + (take - m) * share];
+                *o = if doubled == 1.0 { two } else { [o[0] + (two[0] - o[0]) * doubled, o[1] + (two[1] - o[1]) * doubled] };
                 self.dw = (self.dw + 1) % CHORUS_LEN;
             }
         }
-        self.gain_s += (self.gain - self.gain_s) * 0.05;
-        let mut g = self.gain_s * self.trim;
+        let was = self.gain_s;
+        // (an instrument the new piece has no part for rings out, a third of a second)
+        self.gain_s += (self.gain - self.gain_s) * if self.gain == 0.0 { 0.002 } else { 0.05 };
+        let mut g = self.trim;
         if self.swell_s > 1e-4 {
             g *= 1.0 - self.swell_s * (0.5 - 0.5 * sin01(self.swell_ph));
         }
-        let pan = self.pan * self.spread;
-        let gl = g * (1.0 - pan).min(1.0);
-        let gr = g * (1.0 + pan).min(1.0);
+        let gs = (self.gain_s - was) / n as f32;
         for i in 0..n {
-            let d = 1.0 - self.duck * sc[i];
-            let l = self.buf[i][0] * gl * d;
-            let r = self.buf[i][1] * gr * d;
+            let (g, pan) = (g * (was + gs * (i + 1) as f32), at(0, i));
+            let (rev, dly, rev2) = (at(5, i), at(6, i), at(7, i));
+            let d = 1.0 - at(8, i) * sc[i];
+            let l = self.buf[i][0] * g * (1.0 - pan).min(1.0) * d;
+            let r = self.buf[i][1] * g * (1.0 + pan).min(1.0) * d;
             dry[i][0] += l;
             dry[i][1] += r;
             let m = (l + r) * 0.5;
-            rs[i] += m * self.rev;
-            ds[i] += m * self.dly;
-            r2s[i] += m * self.rev2;
+            rs[i] += m * rev;
+            ds[i] += m * dly;
+            r2s[i] += m * rev2;
         }
     }
 }
@@ -2228,11 +2319,14 @@ impl Synth {
                 if ch == CH_SNARE && kind == 0 {
                     self.gate_left = self.gate_hold;
                 }
-                self.ch[ch].hit(ch == CH_HAT, kind, vel, seed, bank);
+                if self.ch[ch].gain > 0.0 {
+                    self.ch[ch].hit(ch == CH_HAT, kind, vel, seed, bank);
+                }
             }
             Ev::Note { ch, note, vel, len, slide } => {
                 let c = &mut self.ch[ch as usize];
-                if c.voices.is_empty() {
+                // (a shut channel may still be ringing out the last piece's)
+                if c.voices.is_empty() || c.gain <= 0.0 {
                     return;
                 }
                 let i = if c.mono {
@@ -2281,17 +2375,20 @@ impl Synth {
             if any {
                 c.mix(n, &scb[..n], &mut dry[..n], &mut rs[..n], &mut ds[..n], &mut r2s[..n]);
             }
+            c.sounding = any;
         }
         self.rev_s += (self.rev_wet * self.rev_k - self.rev_s) * 0.01;
+        self.m.glide(n);
         for i in 0..n {
             let (dl, dr) = self.dly.tick(self.ds[i]);
             let (rl, rr) = self.rev.tick(self.rs[i] + (dl + dr) * self.dly_rev);
             let mut l = self.dry[i][0] + dl * self.dly_out + rl * self.rev_s;
             let mut r = self.dry[i][1] + dr * self.dly_out + rr * self.rev_s;
-            if self.r2mode != R2_OFF {
+            // (off with the last piece's gate still open: until it has closed)
+            if self.r2mode != R2_OFF || self.gate > 1e-3 {
                 let (a, b) = self.rev2.tick(self.r2s[i]);
-                if self.r2mode == R2_GATE {
-                    if self.gate_left > 0 {
+                if self.r2mode != R2_RUMBLE {
+                    if self.gate_left > 0 && self.r2mode == R2_GATE {
                         self.gate_left -= 1;
                         self.gate += (1.0 - self.gate) * 0.02;
                     } else {
@@ -3557,6 +3654,7 @@ impl Song {
         s.m.out_to = levels::out_gain(self.genre, self.guest, meter);
         if self.piece == 1 {
             s.m.out = s.m.out_to;
+            s.m.settle(levels::settled(self.genre, self.guest));
         }
     }
 
@@ -16145,9 +16243,11 @@ impl Player {
     }
 
     /// When the device asked for the tap's first sample (None: not yet).
-    /// A sample `n` frames into the tap reaches the speakers a latency after
-    /// this, plus `n / TAP_RATE` seconds: buffers are asked for ahead, in
-    /// 85 ms pieces, so when it was taken says little.
+    /// The tap's sample `n` reaches the speakers `n / TAP_RATE` seconds and
+    /// a latency after this, however late or bunched it was taken (it is
+    /// made 85 ms at a time): some 45 ms through SDL (measured to the sound
+    /// server's output; a card's or a headset's own delay comes after), some
+    /// 0.5 s through pacat (a full pipe and its 200 ms: reckoned).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn tap_began(&self) -> Option<Instant> {
         let t = &self.asks.tap;
@@ -16705,6 +16805,61 @@ mod tests {
             v.sort_by(f64::total_cmp);
             println!("{what}: median {:.1} us, p99 {:.1}, max {:.1} (4096 frames)", v[300], v[594], v[599]);
         }
+    }
+
+    /// How far a sample's second difference stands out at `at` (the 8 samples
+    /// from there) from the 100 samples' before, and its size.
+    fn step_at(x: &[f32], at: usize) -> (f32, f32) {
+        let d = |i: usize| (0..2).map(|c| (x[2 * i + c] - 2.0 * x[2 * i - 2 + c] + x[2 * i - 4 + c]).abs()).fold(0.0, f32::max);
+        let near = (at - 100..at).map(d).sum::<f32>() / 100.0;
+        let step = (at..at + 8).map(d).fold(0.0, f32::max);
+        (step / near.max(1e-6), step)
+    }
+
+    /// A new piece's mix, tilt and low-pass set under what the last one
+    /// leaves ringing do not click (one change in seven did, by up to a tenth
+    /// of full scale).
+    #[test]
+    fn a_new_piece_does_not_click() {
+        for g in (0..NG).filter(|&g| g != LOFI) {
+            for seed in 0..6 {
+                let mut e = Engine::new(g, seed);
+                let _ftz = Ftz::on();
+                let mut x = vec![0.0f32; 2 * 9 * RATE as usize];
+                e.render(&mut x);
+                // the sound rung on, no more notes: up to the change and past it
+                let mut x = vec![0.0f32; 2 * 64 * BLOCK];
+                let (a, b) = x.split_at_mut(2 * 32 * BLOCK);
+                a.chunks_mut(2 * BLOCK).for_each(|c| e.syn.render(c));
+                e.song.new_piece(&mut e.syn);
+                e.syn.fx.crackle = 0.0;
+                b.chunks_mut(2 * BLOCK).for_each(|c| e.syn.render(c));
+                let (ratio, step) = step_at(&x, 32 * BLOCK + LOOK - 2);
+                assert!(ratio < 12.0 || step < 0.002, "{} seed {seed}: a step of {step}, {ratio:.0} times its surroundings", GENRES[g]);
+            }
+        }
+    }
+
+    /// A drum hit past its channel's places: the oldest fades, no step.
+    #[test]
+    fn a_full_drum_pool_does_not_click() {
+        let mut c = Channel::new(0, 2);
+        c.drums = vec![DrumPatch { tone: 1.0, f0: 60.0, f1: 60.0, tdec: 2.0, ..DRUM }];
+        let mut x = Vec::new();
+        for k in 0..12 {
+            // the later ones silent: what is heard is the first two going
+            c.hit(false, 0, if k < 2 { 0.5 } else { 0.0 }, 7, None);
+            for _ in 0..37 {
+                c.render(BLOCK, None);
+                x.extend(c.buf.iter().flatten());
+            }
+            if k >= 2 {
+                let (_, step) = step_at(&x, 37 * BLOCK * k);
+                assert!(step < 0.001, "hit {k}: a step of {step}");
+            }
+        }
+        assert!(x[..2 * 37 * BLOCK].iter().any(|v| v.abs() > 0.3));
+        assert!(x[2 * 36 * BLOCK * 11..].iter().all(|v| v.abs() < 0.001));
     }
 
     #[test]
