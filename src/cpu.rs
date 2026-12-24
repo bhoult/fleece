@@ -201,12 +201,28 @@ impl Walk {
     }
 }
 
-/// A histogram: w * h * (r, g, b, count).
+/// A histogram as merge.comp reads it: per bucket the low 16 bits of its r,
+/// g, b and count sums in one u64; then per 16 x 16 tile whether it was
+/// touched, then whether anything in it carried (a u32 each); then per bucket
+/// the carries, laid out as the sums. The GPU copies all but the carries,
+/// which it reads only in tiles that have some.
 #[derive(Clone, Copy)]
 pub struct Hist {
     pub ptr: *mut u32,
     pub w: u32,
     pub h: u32,
+}
+
+impl Hist {
+    /// The bytes before the carries.
+    pub fn sums(w: u32, h: u32) -> usize {
+        w as usize * h as usize * 8 + w.div_ceil(16) as usize * h.div_ceil(16) as usize * 8
+    }
+
+    /// The bytes it takes.
+    pub fn bytes(w: u32, h: u32) -> usize {
+        Hist::sums(w, h) + w as usize * h as usize * 8
+    }
 }
 unsafe impl Send for Hist {}
 unsafe impl Sync for Hist {}
@@ -399,10 +415,36 @@ fn view<const P: u8>(t: &Table, x: F8, y: F8, z: F8, plot: M8, rng: &mut Rng8) -
     }
 }
 
+/// Adds a point of colour `col` (r, g, b a byte each) to a bucket's sums and,
+/// when one passes 16 bits (at the 257th point or later), to its carries; true
+/// if it did. Exact while no colour's sum passes 32 bits: 16.8 million points
+/// at full colour in one bucket in one frame. The add is a locked one, so no
+/// worker's point is lost.
+///
+/// # Safety
+/// Both pointers must be valid.
+#[inline(always)]
+unsafe fn add_point(sums: *const AtomicU64, carries: *const AtomicU64, col: u32) -> bool {
+    let col = col as u64;
+    let add = (col & 0xff) | (col & 0xff00) << 8 | (col & 0xff_0000) << 16 | 1 << 48;
+    let old = unsafe { (*sums).fetch_add(add, Relaxed) };
+    let new = old.wrapping_add(add);
+    // what went over into bits 16, 32, 48 and past the top
+    let carry = ((old ^ add ^ new) >> 16 & 0x1_0001_0001) | ((new < old) as u64) << 48;
+    if carry != 0 {
+        unsafe { (*carries).fetch_add(carry, Relaxed) };
+    }
+    carry != 0
+}
+
 /// `n` steps of the walkers in `wk` with table `t`, plotting into `h`.
 #[inline(never)]
 fn run<const P: u8>(t: &Table, wk: &mut [Walk; GROUPS], rng: &mut Rng8, h: Hist, n: usize) {
-    let hist = h.ptr as *const AtomicU32;
+    let buckets = h.w as usize * h.h as usize;
+    let tiles = h.w.div_ceil(16) as usize * h.h.div_ceil(16) as usize;
+    let hist = h.ptr as *const AtomicU64;
+    let touched = unsafe { hist.add(buckets) } as *const AtomicU32;
+    let carries = unsafe { hist.add(buckets + tiles) };
     let (wf, hf) = (F8::splat(h.w as f32), F8::splat(h.h as f32));
     let cam = t.cam.map(F8::splat);
     for _ in 0..n {
@@ -419,7 +461,15 @@ fn run<const P: u8>(t: &Table, wk: &mut [Walk; GROUPS], rng: &mut Rng8, h: Hist,
             if bits == 0 {
                 continue;
             }
-            let idx = (sy.to_i8().mul_lo(I8::splat(h.w as i32)) + sx.to_i8()).to_array();
+            let (px, py) = (sx.to_i8(), sy.to_i8());
+            let idx = (py.mul_lo(I8::splat(h.w as i32)) + px).to_array();
+            let tile = (py.shr::<4>().mul_lo(I8::splat(h.w.div_ceil(16) as i32)) + px.shr::<4>()).to_array();
+            // the buckets are scattered: fetched together, not one add after another
+            for (l, &i) in idx.iter().enumerate() {
+                if bits >> l & 1 != 0 {
+                    unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(hist.add(i as usize) as *const i8) };
+                }
+            }
             let ci = match &t.pal_fine {
                 Some(_) => (fc * 4096.0).to_i8().max(I8::zero()).min(I8::splat(4095)).to_array(),
                 None => (fc * 256.0).to_i8().max(I8::zero()).min(I8::splat(255)).to_array(),
@@ -431,17 +481,15 @@ fn run<const P: u8>(t: &Table, wk: &mut [Walk; GROUPS], rng: &mut Rng8, h: Hist,
                     Some(f) => f[ci[l] as usize],
                     None => t.pal[ci[l] as usize],
                 };
-                let i = idx[l] as usize * 4;
-                // racy read-modify-write: a rare lost hit is invisible, a locked add costs more
+                let i = idx[l] as usize;
                 unsafe {
-                    let b = &*hist.add(i);
-                    b.store(b.load(Relaxed).wrapping_add(col & 255), Relaxed);
-                    let b = &*hist.add(i + 1);
-                    b.store(b.load(Relaxed).wrapping_add((col >> 8) & 255), Relaxed);
-                    let b = &*hist.add(i + 2);
-                    b.store(b.load(Relaxed).wrapping_add((col >> 16) & 255), Relaxed);
-                    let b = &*hist.add(i + 3);
-                    b.store(b.load(Relaxed).wrapping_add(1), Relaxed);
+                    let t = &*touched.add(tile[l] as usize);
+                    if t.load(Relaxed) == 0 {
+                        t.store(1, Relaxed);
+                    }
+                    if add_point(hist.add(i), carries.add(i), col) {
+                        (*touched.add(tiles + tile[l] as usize)).store(1, Relaxed);
+                    }
                 }
             }
         }
@@ -661,6 +709,43 @@ fn points<const P: u8>(t: &Table, n: usize, seed: u32, out: &mut Vec<[f32; 3]>) 
             let l = bits.trailing_zeros() as usize;
             bits &= bits - 1;
             out.push([xs[l], ys[l], cs[l]]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What merge.comp's `exact` makes of a bucket.
+    fn exact(l: u64, h: u64) -> [u32; 4] {
+        let at = |v: u64, i: u32| (v >> (16 * i)) as u32 & 0xffff;
+        let mut v = [0; 4];
+        for i in 0..4 {
+            let below = if i == 0 { 0 } else { at(h, i - 1) };
+            v[i as usize] = at(l, i).wrapping_add(at(h, i) << 16).wrapping_sub(below);
+        }
+        v
+    }
+
+    /// A bucket's packed sums stay exact far past 16 bits, up to where a
+    /// colour's sum passes 32.
+    #[test]
+    fn packed_sums() {
+        for cols in [[0xffffff, 0xffffff], [0xff00ff, 0x010203], [0x000000, 0x80ff01]] {
+            let (l, h) = (AtomicU64::new(0), AtomicU64::new(0));
+            let mut want = [0u32; 4];
+            for n in 0..16_800_000 {
+                let c = cols[n & 1];
+                unsafe { add_point(&l, &h, c) };
+                for (w, v) in want.iter_mut().zip([c & 255, c >> 8 & 255, c >> 16, 1]) {
+                    *w += v;
+                }
+                if n % 99_991 == 0 {
+                    assert_eq!(exact(l.load(Relaxed), h.load(Relaxed)), want, "after {n}");
+                }
+            }
+            assert_eq!(exact(l.load(Relaxed), h.load(Relaxed)), want);
         }
     }
 }

@@ -21,6 +21,7 @@ uniform vec4 u_bg;
 uniform float u_highlight;
 uniform float u_lin;      // gamma threshold
 uniform float u_exposure; // brightness multiplier (auto-exposure)
+uniform int u_mirror;     // v2: past the edge the histogram is mirrored (flam3: dark)
 
 shared uint sbins[66];
 
@@ -61,10 +62,12 @@ void main() {
         ivec2 b0 = p * u_os - (u_fw - u_os) / 2;
         for (int j = 0; j < u_fw; j++) {
             int by = b0.y + j;
+            if (u_mirror != 0) by = min(abs(by), 2 * u_bsize.y - 2 - by);
             if (by < 0 || by >= u_bsize.y) continue;
             vec4 row = vec4(0.0);
             for (int i = 0; i < u_fw; i++) {
                 int bx = b0.x + i;
+                if (u_mirror != 0) bx = min(abs(bx), 2 * u_bsize.x - 2 - bx);
                 if (bx < 0 || bx >= u_bsize.x) continue;
                 row += u_filt[i] * texelFetch(dens, ivec2(bx, by), 0);
             }

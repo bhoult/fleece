@@ -8,34 +8,73 @@ layout(std430, binding = 3) readonly buffer Hist { uvec2 hist[]; };
 #else
 layout(std430, binding = 3) readonly buffer Hist { uvec4 hist[]; };
 #endif
-layout(std430, binding = 4) buffer Cpu { uvec4 cpu[]; };
+// the CPU's, in system memory: a bucket's sums as above, then per tile
+// whether it was touched and whether anything in it carried (a uint each),
+// then the buckets' carries; and all but the carries copied to video memory
+layout(std430, binding = 4) buffer Cpu { uvec2 cpu[]; };
+layout(std430, binding = 8) readonly buffer Got { uvec2 got[]; };
 layout(rgba32f, binding = 0) uniform image2D acc;
 uniform int u_cpu;
 uniform float u_decay;
 uniform ivec2 u_size;
+// per 16 x 16 tile the fewest hits of a lit bucket (as a float's bits; all
+// ones: none is lit), from which de.comp knows how far its kernels reach
+layout(std430, binding = 7) writeonly buffer Tiles { uint fewest[]; };
+shared uint sfew;
+// whether this tile of the CPU's was touched, and carried
+shared uvec2 scpu;
 
-void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= u_size.x || p.y >= u_size.y) return;
-    uint i = uint(p.y * u_size.x + p.x);
-#ifdef HIST64
-    uvec2 l = hist[i], h = hist[uint(u_size.x * u_size.y) + i];
+// the r, g, b and count sums from their low 16 bits and their carries
+uvec4 exact(uvec2 l, uvec2 h) {
     uvec4 lo = uvec4(l.x & 0xffffu, l.x >> 16, l.y & 0xffffu, l.y >> 16);
     uvec4 hi = uvec4(h.x & 0xffffu, h.x >> 16, h.y & 0xffffu, h.y >> 16);
     // each carry also added 1 to the sum above it
-    vec4 v = vec4(lo + (hi << 16) - uvec4(0u, hi.xyz));
+    return lo + (hi << 16) - uvec4(0u, hi.xyz);
+}
+
+// bucket p's new sums, stored; its hits
+float bucket(ivec2 p) {
+    uint i = uint(p.y * u_size.x + p.x);
+#ifdef HIST64
+    vec4 v = vec4(exact(hist[i], hist[uint(u_size.x * u_size.y) + i]));
 #else
     vec4 v = vec4(hist[i]);
 #endif
-    if (u_cpu != 0) {
-        // the workers' next histogram is this one: cleared where they wrote
-        // (all of it is system memory, slow to write over the bus)
-        uvec4 c = cpu[i];
-        if (c.w != 0u) {
-            v += vec4(c);
-            cpu[i] = uvec4(0u);
+    if (scpu.x != 0u) {
+        uvec2 l = got[i], h = uvec2(0u);
+        if (scpu.y != 0u) {
+            // the workers' next histogram is this one (gpu.rs clears the rest)
+            uint j = uint(u_size.x * u_size.y) + gl_NumWorkGroups.x * gl_NumWorkGroups.y + i;
+            h = cpu[j];
+            if (h != uvec2(0u)) cpu[j] = uvec2(0u);
         }
+        vec4 c = vec4(exact(l, h));
+        // a worker still in the frame before can leave a carry whose sum was
+        // cleared: no colour is over 255 a point
+        v += vec4(min(c.rgb, 255.0 * c.w), c.w);
     }
     if (u_decay > 0.0) v += u_decay * imageLoad(acc, p);
     imageStore(acc, p, v);
+    return v.w;
+}
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        sfew = 0xffffffffu;
+        scpu = uvec2(0u);
+        if (u_cpu != 0) {
+            uint n = gl_NumWorkGroups.x * gl_NumWorkGroups.y, t = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+            // (two u32 to an element)
+            uint a = 2u * uint(u_size.x * u_size.y) + t, b = a + n;
+            scpu = uvec2(got[a / 2u][a & 1u], got[b / 2u][b & 1u]);
+        }
+    }
+    barrier();
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x < u_size.x && p.y < u_size.y) {
+        float n = bucket(p);
+        if (n > 0.0) atomicMin(sfew, floatBitsToUint(n));
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) fewest[gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x] = sfew;
 }
