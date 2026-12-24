@@ -533,8 +533,7 @@ impl App {
     fn adapt(&mut self) {
         let Some(per) = self.r.gpu.round_ms.median().filter(|&ms| ms > 0.0) else { return };
         let rest = self.r.gpu.rest_ms.median().unwrap_or(1.5);
-        let budget = std::env::var("FLEECE_BUDGET").ok().and_then(|b| b.parse().ok()).unwrap_or(self.budget);
-        let target = (self.period * 1000.0) as f32 * budget - rest;
+        let target = (self.period * 1000.0) as f32 * self.budget - rest;
         let want = (target / per).clamp(1.0, self.max_dispatches as f32);
         // the measurements are a few frames old: up a third of the way, down
         // (a frame about to be missed) faster
