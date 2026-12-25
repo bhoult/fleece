@@ -6,6 +6,7 @@
 mod app;
 mod audio;
 mod breed;
+mod controls;
 mod cpu;
 mod cpuvar;
 mod flam3;
@@ -123,6 +124,9 @@ pub struct Opts {
     volume: f32,
     load_level: u8,
     stay: bool,
+    /// --hint: how many launches more show what to try first (3; none once
+    /// music has played)
+    hint: u8,
     /// v2's effects, for V when it starts in classic
     fx_v2: app::Fx,
     classic: bool,
@@ -139,7 +143,7 @@ fn usage() -> ! {
     eprintln!("              [--classic] [--glow 0-3] [--trails 0-2] [--levels|--drift|--hue|--wobble|--backdrop on|off]");
     eprintln!("              [--tilt 0-2] [--audio [MUSIC]] [--audio-strength 0-3] [--music GENRE] [--sound-delay MS]");
     eprintln!("              [--optimize on|off] [--supersample 1-4] [--taste on|off]");
-    eprintln!("              [--load-level full|half|light] [--volume 0-100] [--stay on|off]");
+    eprintln!("              [--load-level full|half|light] [--volume 0-100] [--stay on|off] [--hint 0-3]");
     eprintln!("       the window starts with the size, effects, volume and load it was left with, unless they are given (--fresh: the defaults)");
     eprintln!("       (default: Electric Sheep's frame, 800x592 or sharper in a large window, at 30 fps, with v2's");
     eprintln!("       effects: glow, short trails, auto levels, camera drift, motion for every sheep; --classic: none)");
@@ -204,6 +208,7 @@ fn sane_settings(text: &str) -> Vec<String> {
             "--glow" => number(3),
             "--trails" | "--tilt" => number(2),
             "--volume" => number(100),
+            "--hint" => number(3),
             "--window" => window_size(v).is_some(),
             "--load-level" => matches!(v, "full" | "half" | "light"),
             "--levels" | "--drift" | "--hue" | "--wobble" | "--backdrop" | "--stay" => matches!(v, "on" | "off"),
@@ -262,6 +267,7 @@ fn parse_args(args: Vec<String>) -> Opts {
         volume: 1.0,
         load_level: 0,
         stay: false,
+        hint: 3,
         fx_v2: app::Fx::V2,
         classic: false,
     };
@@ -374,6 +380,10 @@ fn parse_args(args: Vec<String>) -> Opts {
             "--stay" => {
                 i += 1;
                 o.stay = args.get(i).is_some_and(|s| s == "on");
+            }
+            "--hint" => {
+                i += 1;
+                o.hint = (num(i) as u8).min(3);
             }
             "--scale" => {
                 i += 1;
@@ -1277,6 +1287,8 @@ mod tests {
         assert_eq!(sized(&["--es-hd"]), (1280, 720, Some(ES_HD_SIZE)));
         // the artist's credit is never left out by what an earlier run did
         assert!(sane_settings("--credit off").is_empty());
+        // the line for a first launch shows a few times, then no more
+        assert_eq!((o.hint, parse_args(sane_settings("--hint 0")).hint), (3, 0));
         assert!((o.volume - 0.4).abs() < 1e-6 && o.mode == Mode::Window);
     }
 }
