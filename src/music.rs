@@ -125,6 +125,7 @@ mod celtic;
 mod indonesian;
 mod levels;
 mod phrasing;
+pub mod score;
 mod starconflict;
 mod styled;
 mod styles;
@@ -15821,6 +15822,8 @@ struct Engine {
     /// switched away from: it writes and plays nothing more, its sounds
     /// ringing out under the crossfade (two beats never run together)
     done: bool,
+    /// bars begun
+    bars: u64,
 }
 
 impl Engine {
@@ -15833,7 +15836,7 @@ impl Engine {
             syn.tune(&t);
         }
         let song = Song::with(genre, seed, &mut syn, PLAYED);
-        Engine { genre, syn, song, ev: Vec::with_capacity(1024), evi: 0, t: 0, pos: 0.0, cur: (0.0, 1.0), done: false }
+        Engine { genre, syn, song, ev: Vec::with_capacity(1024), evi: 0, t: 0, pos: 0.0, cur: (0.0, 1.0), done: false, bars: 0 }
     }
 
     /// Fills `out` (interleaved stereo).
@@ -15855,6 +15858,7 @@ impl Engine {
                 let len = self.song.bar(&mut self.syn, start, &mut self.ev);
                 self.ev[self.evi..].sort_by_key(|e| e.0);
                 self.cur = (start, len);
+                self.bars += 1;
                 self.pos += len;
                 continue;
             }
@@ -16029,6 +16033,8 @@ struct Asks {
     /// again if it is held)
     now: std::sync::Mutex<Option<Brief>>,
     tap: Tap,
+    /// the score: the bars playing and planned
+    sheet: score::Sheet,
 }
 
 /// How many samples a tap holds (11 s of stereo, 4 MB): a take a frame, or
@@ -16116,6 +16122,8 @@ struct Maker {
     vol: Option<f32>,
     /// the piece last told
     told: Option<Brief>,
+    /// publishes the score
+    scribe: score::Scribe,
 }
 
 /// How long the volume takes over most (63 %) of a change, in samples (15 ms).
@@ -16123,7 +16131,7 @@ const VOL_GLIDE: f32 = 0.015 * SR;
 
 impl Maker {
     fn new(genre: usize, seed: u64, asks: Arc<Asks>) -> Maker {
-        Maker { mix: Mix::new(genre, seed), asks, vol: None, told: None }
+        Maker { mix: Mix::new(genre, seed), asks, vol: None, told: None, scribe: score::Scribe::new() }
     }
 
     fn render(&mut self, out: &mut [f32]) {
@@ -16132,6 +16140,8 @@ impl Maker {
         let t = Instant::now();
         self.mix.render(out);
         self.asks.tap.put(out, t);
+        let at = t.saturating_duration_since(self.asks.tap.born).as_secs_f64();
+        self.scribe.note(&self.mix, out.len() / 2, at, &self.asks.sheet);
         glide(&mut self.vol, f32::from_bits(self.asks.volume.load(Ordering::Relaxed)), out);
         let piece = self.mix.next.as_ref().unwrap_or(&self.mix.cur).song.log.last().copied();
         if piece != self.told
@@ -16221,6 +16231,7 @@ impl Player {
             volume: AtomicU32::new(volume_bits(volume)),
             now: std::sync::Mutex::new(None),
             tap: Tap::new(),
+            sheet: score::Sheet::new(),
         })
     }
 
@@ -16364,8 +16375,12 @@ impl Player {
     /// through pacat (a full pipe and its 200 ms: reckoned).
     pub fn tap_heard(&self) -> Option<Instant> {
         let t = &self.asks.tap;
-        let latency = if self.device.is_some() { 45 } else { 500 };
-        t.begun().then(|| t.born + Duration::from_nanos(t.at.load(Ordering::Relaxed)) + Duration::from_millis(latency))
+        t.begun().then(|| t.born + Duration::from_nanos(t.at.load(Ordering::Relaxed)) + self.latency())
+    }
+
+    /// From a sample asked for to its being heard (see `tap_heard`).
+    fn latency(&self) -> Duration {
+        Duration::from_millis(if self.device.is_some() { 45 } else { 500 })
     }
 
     /// The volume asked for.
@@ -16465,13 +16480,20 @@ fn end_in(song: &mut Song, genre: usize, secs: f64) {
     song.end_at((secs - tail).max(0.0) * RATE as f64, (tail - 1.0).clamp(0.5, 2.5) * RATE as f64);
 }
 
+/// What `render_wav` made.
+pub struct Made {
+    /// where a natural ending's last bar ended (seconds), None when it was
+    /// faded instead (or cut)
+    pub end: Option<f64>,
+    /// every bar as played
+    pub score: Vec<score::ScoreBar>,
+}
+
 /// Renders `secs` seconds of the music `genre` (an id) with `seed` to a
 /// 16-bit stereo 48 kHz WAV (deterministic for a given genre and seed),
 /// ending as `ending` says (but for a cut, 0.1 s of silence after: a video's
-/// soundtrack not the shorter stream), faded in over `fade_in` seconds. Ok:
-/// where a natural ending's last bar ended (seconds), None when it was faded
-/// instead (or cut).
-pub fn render_wav(genre: usize, seed: u64, secs: f64, path: &str, ending: Ending, fade_in: f64) -> Result<Option<f64>, String> {
+/// soundtrack not the shorter stream), faded in over `fade_in` seconds.
+pub fn render_wav(genre: usize, seed: u64, secs: f64, path: &str, ending: Ending, fade_in: f64) -> Result<Made, String> {
     let pad = if ending == Ending::Cut { 0.0 } else { 0.1 };
     let end = (secs.max(0.0) * RATE as f64).round() as usize;
     let frames = (end as f64 + pad * RATE as f64).round() as usize;
@@ -16493,12 +16515,14 @@ pub fn render_wav(genre: usize, seed: u64, secs: f64, path: &str, ending: Ending
     if ending == Ending::Natural {
         end_in(&mut mix.cur.song, genre, secs);
     }
+    let mut keeper = score::Keeper::new();
     let mut f = vec![0.0f32; 2 * CHUNK];
     let mut left = frames;
     let mut t = 0usize;
     while left > 0 {
         let n = left.min(CHUNK);
         mix.render(&mut f[..2 * n]);
+        keeper.note(&mix, n);
         for (k, x) in f[..2 * n].iter().enumerate() {
             let g = if fade_in > 0.0 { smooth((t + k / 2) as f64 / (fade_in * RATE as f64)) } else { 1.0 };
             data.extend_from_slice(&to_i16(x * g).to_le_bytes());
@@ -16526,7 +16550,7 @@ pub fn render_wav(genre: usize, seed: u64, secs: f64, path: &str, ending: Ending
         }
     }
     std::fs::write(path, data).map_err(|e| format!("{path}: {e}"))?;
-    Ok(if ending == Ending::Natural { done } else { None })
+    Ok(Made { end: if ending == Ending::Natural { done } else { None }, score: keeper.bars })
 }
 
 /// A smoothstep from 0 (at 0) to 1 (at 1).
@@ -16652,7 +16676,7 @@ pub fn cli(args: &[String], seed: u64, ending: Ending, fade_in: f64) {
     samples::load_now();
     let t0 = Instant::now();
     let done = match render_wav(genre, seed, secs, path, ending, fade_in) {
-        Ok(d) => d,
+        Ok(m) => m.end,
         Err(e) => {
             eprintln!("fleece: {e}");
             std::process::exit(1);
@@ -16735,6 +16759,69 @@ mod tests {
                     song.new_piece(&mut syn);
                 }
             }
+        }
+    }
+
+    /// FNV-1a over what the composer writes in `secs` seconds: every bar's
+    /// start and length, every event's time and contents, to the bit.
+    fn notes_hash(id: usize, seed: u64, secs: f64, natural: bool) -> u64 {
+        let mut e = Engine::new(id, seed);
+        if natural {
+            end_in(&mut e.song, id, secs);
+        }
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        let mut eat = |x: u64| {
+            for b in x.to_le_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x100_0000_01B3);
+            }
+        };
+        let mut ev = Vec::new();
+        while e.pos < secs * SR as f64 {
+            let len = e.song.bar(&mut e.syn, e.pos, &mut ev);
+            eat(e.pos.to_bits());
+            eat(len.to_bits());
+            for (t, x) in ev.drain(..) {
+                eat(t);
+                let (a, b) = match x {
+                    Ev::Hit { ch, kind, vel } => ((ch as u64) << 8 | kind as u64, vel.to_bits() as u64),
+                    Ev::Note { ch, note, vel, len, slide } => {
+                        eat((note.to_bits() as u64) << 32 | len.to_bits() as u64);
+                        (1 << 16 | (ch as u64) << 8 | slide as u64, vel.to_bits() as u64)
+                    }
+                    Ev::Riser { secs, vel } => (2 << 16, (secs.to_bits() as u64) << 32 | vel.to_bits() as u64),
+                };
+                eat(a);
+                eat(b);
+            }
+            e.pos += len;
+        }
+        h
+    }
+
+    /// A seed's music keeps its notes: ten minutes of every genre, three
+    /// seeds, and one natural ending in 75 s; six mixes.
+    #[test]
+    fn notes_unchanged() {
+        let ids: Vec<usize> = (0..NG).chain((0..6).map(|k| mix_id(k * 5, Some((k * 7 + 3) % NG)))).collect();
+        let got: Vec<u64> = ids
+            .iter()
+            .map(|&id| (1..=3).map(|s| notes_hash(id, s, 600.0, false)).fold(notes_hash(id, 4, 75.0, true), |a, h| a.rotate_left(7) ^ h))
+            .collect();
+        let want: &[u64] = &[
+            // from round three's composer (0e98cf5)
+            0x2a41c970b4fa978a, 0x3fb62f4c1a2bd859, 0x74dad5900d9481dc, 0x425ead487d565dbc,
+            0xbad917658e878f6e, 0xeef62db03156c6f2, 0x6a0542266c856c92, 0xa3960ea2fe5aa336,
+            0x496fb5eaa6e07e50, 0x5cdfa01ebbb2c677, 0x05fb6b4062b13a83, 0x0ba55c1406488c8d,
+            0x9f224ec890f30137, 0x6c35a65ebffbf509, 0x1a1fce9542a04dc7, 0x6e232161fc49545d,
+            0x4627871e8c70ec25, 0x193e6294312a3d67, 0x26a6dfc1898dfb40, 0x3f8b68b93819749c,
+            0x3cf999591c0d3d0a, 0x42534ff50e8cc346, 0x400f8ccc740edca3, 0x76137ecc162dc373,
+            0x5072d0ae18b0eb50, 0x9b53ed047f3d0f9d, 0x0fba4b39da1b140f, 0x86fcd0ef60eb8f7e,
+            0x25a17521b8389bdb, 0x49356f0bc81e6814, 0xdd7950c164a7d72e, 0x780b5faf824a62a8,
+            0x94e8a7f0477032d3, 0x2cf298df2057ff21,
+        ];
+        assert_eq!(got.len(), want.len());
+        for (k, &id) in ids.iter().enumerate() {
+            assert_eq!(got[k], want[k], "{}'s notes changed: now {:#018x}", name(id), got[k]);
         }
     }
 

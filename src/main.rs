@@ -6,6 +6,7 @@
 mod app;
 mod audio;
 mod breed;
+mod conduct;
 mod controls;
 mod cpu;
 mod cpuvar;

@@ -970,6 +970,13 @@ impl Song {
         self.sw.bars = bars;
     }
 
+    /// The 16ths of bar `k` of section `sec`, not begun yet (the battle's odd
+    /// bars are drawn as it begins).
+    pub(super) fn starconflict_ahead(&self, sec: usize, k: u32) -> u32 {
+        let long = self.sw.map[sec].part == SP_FINALE && k + 1 == self.plan[sec].bars;
+        self.sw.bar_steps + if long { 2 * self.sw.beat_steps } else { 0 }
+    }
+
     /// The bar's two chords.
     fn sw_chords(&self) -> [Harm; 2] {
         [self.chord(self.sec_bar * 2), self.chord(self.sec_bar * 2 + 1)]

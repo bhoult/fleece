@@ -31,6 +31,9 @@ pub struct Xform {
     pub opacity: f32,
     /// turns with the loop (symmetry xforms don't)
     pub animate: bool,
+    /// between two sheep, how much of it turns (0 to 1: a symmetry xform
+    /// becoming one that turns, or the other way; None: as `animate` says)
+    pub turning: Option<f32>,
     pub c: Affine,
     pub post: Affine,
     pub vars: Vec<VarUse>,
@@ -153,6 +156,7 @@ impl Xform {
             speed: 0.5,
             opacity: 1.0,
             animate: true,
+            turning: None,
             c: IDENTITY,
             post: IDENTITY,
             vars: vec![VarUse { id: 0, w: 1.0, p: [0.0; NP] }],
@@ -468,6 +472,7 @@ impl Genome {
             speed: 0.0,
             opacity: 1.0,
             animate: false,
+            turning: None,
             c,
             post: IDENTITY,
             vars: vec![VarUse { id: 0, w: 1.0, p: [0.0; NP] }],
@@ -586,14 +591,15 @@ pub fn rotate_linear(a: &Affine, s: f32, c: f32) -> Affine {
     ]
 }
 
-/// Classic: of more than NV variations the first are taken, as before v2,
-/// however strong the others are.
-pub static FIRST_ONLY: AtomicBool = AtomicBool::new(false);
+/// The show is in classic, whose pictures stay as they were: of more than NV
+/// variations the first are taken, however strong the others are, and a
+/// morph's angles go as flam3 takes them at each instant (interp::winds).
+pub static CLASSIC: AtomicBool = AtomicBool::new(false);
 
 /// The weight of the first variation there is no room for, the variations
 /// taken from the strongest down (0: there is room for all).
 fn crowded_out(vars: &[VarUse]) -> f32 {
-    if vars.len() <= NV || FIRST_ONLY.load(Ordering::Relaxed) {
+    if vars.len() <= NV || CLASSIC.load(Ordering::Relaxed) {
         return 0.0;
     }
     let mut w: Vec<f32> = vars.iter().map(|v| v.w.abs()).filter(|&w| w != 0.0).collect();

@@ -2,9 +2,11 @@
 //! the frame loop that keeps the GPU's iteration budget filling the frame,
 //! the HUD and the keys.
 
+use crate::conduct::{Accent, Accents};
 use crate::controls::{self, BAR, CARDS, Desk, MORE, NOTE, PANEL, REC, STATS, STRIP, TIP, TITLE};
 use crate::gpu::{self, Gpu};
 use crate::hud::{self, Icon, Line};
+use crate::music::score::ScoreBar;
 use crate::render::{Renderer, Stats};
 use crate::sample::Sample;
 use crate::sdl::{self, Window};
@@ -265,6 +267,17 @@ pub struct App {
     audio: Option<crate::audio::Audio>,
     track: Option<(Vec<crate::audio::Levels>, f64)>,
     track_t: f64,
+    /// the bars of the soundtrack fleece made (as played; else none), and
+    /// those around now of the music playing or in the video, in seconds
+    /// from now as heard
+    track_score: Vec<ScoreBar>,
+    score: Vec<ScoreBar>,
+    accents: Accents,
+    /// the sound's levels and the accent as last taken: a paused picture's
+    held: ([f32; 6], Accent),
+    conduct_log: bool,
+    /// from a frame made to its being seen (seconds), for the score
+    lead: f64,
     /// music fleece makes and plays (N), its seed, and the secondary genre
     /// (J) drumming for the primary one
     music: Option<crate::music::Player>,
@@ -313,7 +326,7 @@ impl App {
         if !genebank.0.is_empty() {
             eprintln!("fleece: {} real sheep in the genebank ({})", genebank.0.len(), crate::genebank_source());
         }
-        genome::FIRST_ONLY.store(o.fx.classic(), Relaxed);
+        genome::CLASSIC.store(o.classic || o.fx.classic(), Relaxed);
         let show = Show::new(o.seed, saved, crate::load_files(&o.load), genebank);
         {
             let mut f = show.flock.lock().unwrap();
@@ -424,6 +437,12 @@ impl App {
             audio: None,
             track: None,
             track_t: 0.0,
+            track_score: Vec::new(),
+            score: Vec::new(),
+            accents: Accents::new(),
+            held: ([0.0; 6], Accent::NONE),
+            lead: 0.03,
+            conduct_log: std::env::var_os("FLEECE_CONDUCT_LOG").is_some(),
             music: None,
             music_seed: o.seed as u64,
             music_with: None,
@@ -435,26 +454,38 @@ impl App {
     /// overrides the adaptive budget (video).
     pub fn frame(&mut self, dt: f64, fixed: Option<u32>) -> Option<Stats> {
         let heard = self.audio_levels();
-        // (a paused picture holds still while it refines)
-        let audio = if self.paused { self.look.audio } else { heard };
+        // the form of fleece's own music colours what is heard (accents 0 and
+        // 1 without it); a paused picture holds still while it refines
+        self.read_score(dt);
+        if !self.paused {
+            self.held = (heard, self.accents.next(&self.score, dt, heard[5] as f64));
+        }
+        let (mut audio, accent) = self.held;
         // a recording takes the sound from when audio or music is on (music
         // whose instruments are still loading: from when it begins, or the
         // recording would settle on what the speakers play)
         let sound = (self.fx.audio > 0 || self.music.is_some()) && self.music_pending.is_none() && self.track.is_none();
         self.record_sound(sound);
         let k = AUDIO_STRENGTH[self.fx.audio as usize % 4];
+        let flash = audio[5] as f64 * k * accent.flash;
+        let lift = k * accent.lift;
+        audio[5] *= accent.push as f32;
         let [loud, _, _, _, high, beat] = audio.map(|v| v as f64 * k);
-        // loud music turns the sheep faster
-        let dt_show = if self.paused { 0.0 } else { dt * SPEEDS[self.speed] * (1.0 + 0.6 * loud) };
+        // loud music turns the sheep faster, a main section a little, a break slower
+        let dt_show = if self.paused { 0.0 } else { dt * SPEEDS[self.speed] * (1.0 + 0.6 * loud) * (1.0 + 0.08 * lift) };
         if !self.paused {
-            self.show.advance(dt_show);
+            let shown = self.show.shown;
+            self.show.advance(dt_show, dt, SPEEDS[self.speed], &self.score);
+            if self.show.shown != shown && self.conduct_log {
+                self.log_arrival();
+            }
         }
         if self.go_to.is_some_and(|i| self.show.go_to(i)) {
             self.go_to = None;
         }
         // the music runs the drift ahead when loud, and turns the hues with
         // its highs and a step on each beat (~0.03 of a turn)
-        self.drift_lead += dt_show * 3.0 * loud;
+        self.drift_lead += dt_show * 3.0 * loud * (1.0 + 0.2 * accent.lift);
         self.hue_lead += dt_show * (6.0 * high + 58.0 * beat);
         self.look = Look {
             drift: self.fx.drift,
@@ -471,8 +502,8 @@ impl App {
         let (mut glow, mut cap) = GLOW[self.fx.glow as usize % 4];
         if glow > 0.0 {
             // the glow swells with the music and flares on the beats
-            glow *= (1.0 + 0.6 * loud - 0.3 * k + 0.8 * beat) as f32;
-            cap *= (1.0 + 0.6 * beat) as f32;
+            glow *= (1.0 + 0.6 * loud - 0.3 * k + 0.8 * flash) as f32;
+            cap *= (1.0 + 0.6 * flash) as f32;
         }
         (self.r.gpu.glow, self.r.gpu.glow_cap) = (glow, cap);
         // paused, the picture gathers all it is given: with another look it
@@ -485,6 +516,7 @@ impl App {
         let look = [f.tilt, f.audio, f.drift as u8, f.hue as u8, f.wobble as u8, self.blur as u8, self.in_classic as u8];
         self.start_over = self.paused && look != self.drawn_look;
         self.drawn_look = look;
+        genome::CLASSIC.store(self.classic(), Relaxed);
         let n = if self.blur { BLUR_SAMPLES } else { 1 };
         let shutter = SHUTTER_FRAMES / show::ES_FPS;
         let t_build = Instant::now();
@@ -492,13 +524,12 @@ impl App {
         let mid = self.show.samples(n, shutter, bw, bh, &self.look, &mut self.samples);
         self.build_ms += (t_build.elapsed().as_secs_f64() * 1000.0 - self.build_ms) * 0.1;
         self.r.gpu.dither = !self.fx.classic();
-        genome::FIRST_ONLY.store(self.fx.classic(), Relaxed);
         let mut tone = tone_of(&mid);
         // the music's brightness, on top of auto-levels (which leaves it out
         // of what it steers): louder is brighter, each beat a flash; the
         // picture moves as exposure^(1 / gamma), hence the gamma
         let g = mid.gamma.max(1.0) as f64;
-        let ev = g * (0.25 * (loud - 0.5 * k) + 0.25 * beat);
+        let ev = g * (0.25 * (loud - 0.5 * k) + 0.25 * flash + 0.05 * lift);
         self.audio_ev = [ev, self.audio_ev[0]];
         let levels = if self.fx.levels { self.exposure } else { 0.0 };
         tone.exposure = (levels + self.audio_ev[0]).exp() as f32;
@@ -521,7 +552,7 @@ impl App {
             .map(|d| d as f32)
             .or(self.target_q.map(|q| ((q * self.rw as f32 * self.rh as f32) / per_round).ceil().clamp(1.0, 4096.0)))
             .unwrap_or(self.dispatches);
-        self.r.in_parts = !self.fx.classic() && !self.paused && (fixed.is_some() || self.target_q.is_some());
+        self.r.in_parts = !self.classic() && !self.paused && (fixed.is_some() || self.target_q.is_some());
         let st = self.r.step(&self.samples, tone, ppu * ppu, d, keep, false);
         if fixed.is_none() && self.target_q.is_none() {
             self.adapt();
@@ -628,6 +659,43 @@ impl App {
             }
         };
         [l.rms, l.bands[0], l.bands[1], l.bands[2], l.bands[3], l.beat]
+    }
+
+    fn classic(&self) -> bool {
+        self.in_classic || self.fx.classic()
+    }
+
+    /// The score of fleece's own music around now, while the show follows it
+    /// (else empty: other music has none): as heard when the picture made now
+    /// is seen, a frame and some later, or at this point of a video.
+    fn read_score(&mut self, dt: f64) {
+        self.score.clear();
+        // (classic moves by its own clock, as it always has)
+        if self.fx.audio == 0 || self.classic() {
+            return;
+        }
+        if self.track.is_some() {
+            // (the bar playing and what a slow show looks ahead for)
+            let t = self.track_t;
+            let from = self.track_score.partition_point(|b| b.at <= t).saturating_sub(4);
+            self.score.extend(self.track_score[from..].iter().take(128).map(|b| ScoreBar { at: b.at - t, ..*b }));
+        } else if let Some(m) = &self.music
+            && m.score(&mut self.score)
+        {
+            // (a frame and a half, evened out: it moves no morph about)
+            self.lead += ((1.5 * dt).min(0.1) - self.lead) * 0.05;
+            self.score.iter_mut().for_each(|b| b.at -= self.lead);
+        }
+    }
+
+    /// FLEECE_CONDUCT_LOG: each sheep's arrival against the score.
+    fn log_arrival(&self) {
+        let (aimed, stayed) = self.show.arrival();
+        let near = self.score.iter().filter(|b| b.grade > 0).min_by(|a, b| a.at.abs().total_cmp(&b.at.abs()));
+        let what = near.map_or("no phrase near".into(), |b| {
+            format!("{:+.0} ms from bar {} of section {} (kind {}, grade {})", -1000.0 * b.at, b.bar, b.sec, b.kind, b.grade)
+        });
+        eprintln!("conduct: sheep {} arrived{}, the last stayed {stayed:.1} s, {what}, {:.0} fps", self.show.cur.id, if aimed { " timed" } else { "" }, self.fps);
     }
 
     /// Keeps the GPU's work on a frame at `budget` of the display's frame
@@ -988,7 +1056,7 @@ impl App {
             pinned: self.pinned,
             more: self.more,
             fx: self.fx,
-            classic: self.in_classic || self.fx.classic(),
+            classic: self.classic(),
             music: self.music_id().map(|id| crate::music::parts(id).0),
             drummer: self.music_with,
             volume: self.muted.is_none().then_some(self.volume),
@@ -1188,7 +1256,7 @@ impl App {
             if self.refit {
                 self.fixed = Some((self.rw, self.rh));
             } else {
-                let small = self.in_classic || self.fx.classic() || self.load as usize == LOADS.len() - 1;
+                let small = self.classic() || self.load as usize == LOADS.len() - 1;
                 self.fixed = Some(if small { crate::ES_SIZE } else { auto_size(dw, dh) });
             }
         }
@@ -1602,7 +1670,7 @@ impl App {
             // v2's effects
             'v' => {
                 let audio = self.fx.audio;
-                if self.in_classic || self.fx.classic() {
+                if self.classic() {
                     self.fx = self.fx_saved;
                     if audio > 0 {
                         self.fx.audio = audio;
@@ -2127,7 +2195,10 @@ pub fn video(o: &Opts) {
             // the recorded instruments first: a seed's music the same every time
             crate::samples::load_now();
             match crate::music::render_wav(g, o.seed as u64, secs, &path, ending, 0.5 * fade) {
-                Ok(d) => music_end = d,
+                Ok(m) => {
+                    music_end = m.end;
+                    app.track_score = m.score;
+                }
                 Err(e) => {
                     eprintln!("fleece: music: {e}");
                     std::process::exit(1)
