@@ -17677,6 +17677,126 @@ mod sample_tests {
         assert!(c.dv.iter().all(|d| d.sm.n == 0));
     }
 
+    /// A slide on a plucked string takes it to the new note (the synthesiser's
+    /// stayed at the old), its ringing neither struck again nor cut.
+    #[test]
+    fn a_slide_retunes_a_plucked_string() {
+        let mut r = Rng::new(3);
+        let p = Patch { samp: 0, glide: 0.03, ..banjo(&mut r) };
+        assert!(p.ks > 0.0);
+        let mut v = VOICE;
+        v.start(&p, 57.0, 0.8, (2.0 * SR) as i64, false, 1, None, 0);
+        let mut render = |v: &mut Voice, secs: f32| {
+            let mut out = vec![[0.0f32; 2]; (secs * SR) as usize];
+            out.chunks_mut(BLOCK).for_each(|c| v.render(1.0, c, None));
+            out
+        };
+        let before = render(&mut v, 0.15);
+        v.start(&p, 62.0, 0.8, (2.0 * SR) as i64, true, 1, None, 0);
+        let after = render(&mut v, 0.6);
+        // how alike the sound is one period of `note` later
+        let alike = |x: &[[f32; 2]], note: f32| {
+            let lag = (SR as f64 / hz(note)).round() as usize;
+            let dot = |a: &[[f32; 2]], b: &[[f32; 2]]| a.iter().zip(b).map(|(a, b)| a[0] * b[0]).sum::<f32>();
+            let (a, b) = (&x[..x.len() - lag], &x[lag..]);
+            dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()
+        };
+        let x = &after[14400..24000];
+        assert!(alike(&before[2400..], 57.0) > 0.9);
+        assert!(alike(x, 62.0) > 0.9 && alike(x, 57.0) < 0.8, "{} {}", alike(x, 62.0), alike(x, 57.0));
+        let step = |v: &[[f32; 2]]| v.windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
+        assert!(step(&after[..4800]) <= step(&before), "a click at the slide");
+        assert!(rms(&after[..2400]) < 1.1 * rms(&before[4800..]), "struck again");
+    }
+
+    /// The sixties' hiss sounds with no crackle, and draws from no stream but
+    /// its own.
+    #[test]
+    fn hiss_without_crackle() {
+        let mut fx = Fx::new();
+        fx.hiss = 0.0015;
+        let mut out = vec![[0.0f32; 2]; 4800];
+        assert!(fx.render(&mut out));
+        assert!((1e-4..1e-3).contains(&rms(&out)), "{}", rms(&out));
+        let new = Fx::new();
+        assert_eq!((fx.n.0, fx.n2.0), (new.n.0, new.n2.0));
+    }
+
+    /// In every mix both kits have the same hits in the same places on the
+    /// snare's, the percussion's and the cymbals' channels.
+    #[test]
+    fn a_mixs_kits_mean_the_same() {
+        for id in (0..IDS).filter(|&id| canon(id) == id && parts(id).1.is_some()) {
+            for seed in 1..=3 {
+                let e = Engine::new(id, seed);
+                for (ch, [a, b]) in e.song.band.kits.iter().filter(|k| matches!(k.0, CH_SNARE | CH_PERC | CH_CYM)) {
+                    let is = |v: &[DrumPatch]| (0..v.len()).map(|k| hit_is(*ch, v, k)).collect::<Vec<_>>();
+                    // (the longer's further places are never asked for)
+                    assert_eq!(is(a), is(b), "{} seed {seed} channel {ch}", name(id));
+                }
+            }
+        }
+        // the swells, recorded: never for a ride's line, and a swell's own
+        // place never another kit's ride
+        let mut r = Rng::new(1);
+        let mut swells = starconflict::sw_kit_cymbals(&mut r);
+        swells.iter_mut().zip(1..).for_each(|(d, id)| d.samp = id);
+        let band: Vec<DrumPatch> = [21, 22].map(|samp| DrumPatch { samp, ..DRUM }).to_vec();
+        let samps = |v: Vec<DrumPatch>| v.iter().map(|d| d.samp).collect::<Vec<_>>();
+        assert_eq!(samps(fitted(CH_CYM, &band, swells.clone())), [1, 22]);
+        // (a crash stands for the gong)
+        assert_eq!(samps(fitted(CH_CYM, &swells, band)), [21, 2, 3, 21]);
+    }
+
+    /// A waltz's bass strikes one note at a time, and a western choir's chord
+    /// is gone when the next one comes.
+    #[test]
+    fn one_bass_note_and_one_chord_at_a_time() {
+        for (g, ch) in [(CLASSICAL, CH_BASS), (ORCHESTRA, CH_BASS), (WESTERN, CH_DRONE)] {
+            let mut seen = 0;
+            for seed in 0..12 {
+                let mut e = Engine::new(g, seed);
+                let mut ev = Vec::new();
+                let mut open: Vec<(u64, u64, i32)> = Vec::new();
+                while e.pos < 400.0 * SR as f64 {
+                    e.pos += e.song.bar(&mut e.syn, e.pos, &mut ev);
+                    let choir = e.syn.ch[CH_DRONE].patch.a >= 0.05;
+                    for (t, x) in ev.drain(..) {
+                        if let Ev::Note { ch: c, note, len, .. } = x
+                            && c as usize == ch
+                            && (ch == CH_BASS || choir)
+                        {
+                            open.push((t, t + (len * SR) as u64, note as i32));
+                        }
+                    }
+                }
+                open.sort();
+                for w in open.windows(2).filter(|_| ch == CH_BASS) {
+                    seen += 1;
+                    assert!(
+                        w[1].0 - w[0].0 > 480,
+                        "{} seed {seed}: two strikes at {} s",
+                        GENRES[g],
+                        w[0].0 / RATE as u64
+                    );
+                }
+                for &(t, _, _) in open.iter().filter(|_| ch == CH_DRONE) {
+                    let now: Vec<i32> = open.iter().filter(|n| n.0 == t).map(|n| n.2 % 12).collect();
+                    for old in open.iter().filter(|n| n.0 < t && n.1 > t) {
+                        seen += 1;
+                        assert!(
+                            now.contains(&(old.2 % 12)),
+                            "seed {seed}: {} held under {now:?} at {} s",
+                            old.2,
+                            t / RATE as u64
+                        );
+                    }
+                }
+            }
+            assert!(seen > 0 || g == WESTERN, "{}: nothing checked", GENRES[g]);
+        }
+    }
+
     /// Where `samples::CAL` and `CAL_DRUM` come from: the synthesiser's plain
     /// saw against a sine at the samples' reference level; a dozen of its
     /// drums against MuseScore General's Standard kit's of the same kinds
