@@ -12,6 +12,7 @@ pub const SDL_WINDOW_FULLSCREEN_DESKTOP: u32 = 0x1001;
 pub const SDL_WINDOW_OPENGL: u32 = 0x2;
 pub const SDL_WINDOW_HIDDEN: u32 = 0x8;
 pub const SDL_WINDOW_RESIZABLE: u32 = 0x20;
+const SDL_WINDOW_MAXIMIZED: u32 = 0x80;
 pub const SDL_WINDOWPOS_CENTERED: c_int = 0x2FFF_0000;
 
 const SDL_GL_DOUBLEBUFFER: c_int = 5;
@@ -116,6 +117,11 @@ unsafe extern "C" {
     fn SDL_PollEvent(ev: *mut Event) -> c_int;
     fn SDL_ShowCursor(toggle: c_int) -> c_int;
     fn SDL_GetWindowDisplayIndex(win: *mut c_void) -> c_int;
+    fn SDL_GetWindowFlags(win: *mut c_void) -> u32;
+    fn SDL_SetWindowSize(win: *mut c_void, w: c_int, h: c_int);
+    fn SDL_SetWindowPosition(win: *mut c_void, x: c_int, y: c_int);
+    /// `rect`: x, y, w, h
+    fn SDL_GetDisplayUsableBounds(index: c_int, rect: *mut [c_int; 4]) -> c_int;
     fn SDL_GetCurrentDisplayMode(index: c_int, mode: *mut DisplayMode) -> c_int;
 }
 
@@ -308,6 +314,28 @@ impl Window {
         let (mut w, mut h) = (0, 0);
         unsafe { SDL_GetWindowSize(self.win, &mut w, &mut h) };
         (w.max(1) as u32, h.max(1) as u32)
+    }
+
+    pub fn is_maximized(&self) -> bool {
+        unsafe { SDL_GetWindowFlags(self.win) & SDL_WINDOW_MAXIMIZED != 0 }
+    }
+
+    /// A window larger than its screen has room for (its size was another
+    /// screen's) made to fit.
+    pub fn shrink_to_screen(&self) {
+        let mut r = [0 as c_int; 4];
+        let i = unsafe { SDL_GetWindowDisplayIndex(self.win) };
+        if i < 0 || unsafe { SDL_GetDisplayUsableBounds(i, &mut r) } != 0 {
+            return;
+        }
+        let (w, h) = self.window_size();
+        let (nw, nh) = ((w as c_int).min(r[2].max(320)), (h as c_int).min(r[3].max(240)));
+        if (nw, nh) != (w as c_int, h as c_int) {
+            unsafe {
+                SDL_SetWindowSize(self.win, nw, nh);
+                SDL_SetWindowPosition(self.win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+            }
+        }
     }
 
     pub fn is_fullscreen(&self) -> bool {

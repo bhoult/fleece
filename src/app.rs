@@ -259,6 +259,9 @@ impl App {
             eprintln!("fleece: {e}");
             std::process::exit(1)
         });
+        if o.fit_screen && !headless && !o.fullscreen {
+            win.shrink_to_screen();
+        }
         let g = crate::gl::Gl::load(Window::proc_address).unwrap_or_else(|e| {
             eprintln!("fleece: {e}");
             std::process::exit(1)
@@ -786,7 +789,7 @@ impl App {
         if let Some(r) = &self.rec {
             let s = r.seconds() as u64;
             let line = Line::new(14.0, true, format!("{}:{:02}", s / 60, s % 60), hud::BRIGHT);
-            let line = line.and(if r.wants_own() { "   with the music" } else if r.has_sound() { "   with sound" } else { "   no sound" }, hud::SOFT);
+            let line = line.and(if r.wants_own() { if self.music.is_some() { "   with the music" } else { "   the music is off" } } else if r.has_sound() { "   with sound" } else { "   no sound" }, hud::SOFT);
             let line = line.and(if self.burn_credit { "   R stops" } else { "   credit in metadata only   R stops" }, hud::FAINT);
             // between the other two cards where it fits, else below them
             let y = if w >= 1500.0 * u { m } else if narrow { m + 152.0 * u } else { m + 92.0 * u };
@@ -1152,7 +1155,7 @@ impl App {
     /// Matches the render size to the window (unless it is fixed).
     fn fit(&mut self) {
         let (dw, dh) = self.win.drawable_size();
-        if !self.win.is_fullscreen() {
+        if !self.win.is_fullscreen() && !self.win.is_maximized() {
             self.window = self.win.window_size();
         }
         let (rw, rh) = self.fixed.unwrap_or_else(|| render_size(dw, dh, self.scale));
@@ -1184,6 +1187,17 @@ impl App {
         self.set_render(rw, rh);
     }
 
+    /// The GPU's buffers for a `rw` x `rh` picture. No memory for them even
+    /// without supersampling: fleece ends, its recordings finished first.
+    fn fit_buffers(&mut self, rw: u32, rh: u32) {
+        if let Err(e) = try_histogram(&mut self.r.gpu, rw, rh, self.supersample) {
+            eprintln!("fleece: {e}");
+            self.stop_recording();
+            self.finished(true);
+            std::process::exit(1)
+        }
+    }
+
     fn set_render(&mut self, rw: u32, rh: u32) {
         if (rw, rh) != (self.rw, self.rh) {
             // a video keeps one frame size: a new size ends the recording
@@ -1192,7 +1206,7 @@ impl App {
             }
             // no worker may still be writing into the histograms being freed
             self.r.quiesce();
-            fit_histogram(&mut self.r.gpu, rw, rh, self.supersample);
+            self.fit_buffers(rw, rh);
             self.rw = rw;
             self.rh = rh;
         }
@@ -1232,8 +1246,12 @@ impl App {
         self.r.use_cpu = s.use_cpu;
         if (s.supersample, s.rw, s.rh) != (self.supersample, self.rw, self.rh) {
             (self.fixed, self.scale, self.supersample) = (s.fixed, s.scale, s.supersample);
+            // (a recording begun while the optimizer tried another size)
+            if (s.rw, s.rh) != (self.rw, self.rh) {
+                self.stop_recording();
+            }
             self.r.quiesce();
-            fit_histogram(&mut self.r.gpu, s.rw, s.rh, s.supersample);
+            self.fit_buffers(s.rw, s.rh);
             (self.rw, self.rh) = (s.rw, s.rh);
         }
     }
@@ -1252,7 +1270,7 @@ impl App {
             1 if self.r.gpu.os > 1 => {
                 self.supersample = 1;
                 self.r.quiesce();
-                fit_histogram(&mut self.r.gpu, self.rw, self.rh, 1);
+                self.fit_buffers(self.rw, self.rh);
                 true
             }
             2 => budget(0.55),
@@ -1413,7 +1431,7 @@ impl App {
         let i = SUPERSAMPLES.iter().position(|&s| s == self.supersample).unwrap_or(0);
         self.supersample = SUPERSAMPLES[(i + 1) % SUPERSAMPLES.len()];
         self.r.quiesce();
-        fit_histogram(&mut self.r.gpu, self.rw, self.rh, self.supersample);
+        self.fit_buffers(self.rw, self.rh);
     }
 
     /// A key, in the window or from --keys: false to quit.
@@ -1569,6 +1587,10 @@ impl App {
                 self.rec = Some(r);
             }
             Err(e) => {
+                // (the name's own empty file)
+                if std::fs::metadata(&path).is_ok_and(|m| m.len() == 0) {
+                    let _ = std::fs::remove_file(&path);
+                }
                 eprintln!("fleece: cannot record: {e}");
                 self.tell(format!("Cannot record: {e}"), 5.0);
             }
@@ -1622,7 +1644,8 @@ impl App {
         if let (true, Some(m)) = (rec.wants_own(), &self.music) {
             // (a player begun since the last frame has no tap yet)
             m.tap();
-            rec.own_sound(&m.take_tap(), m.tap_began());
+            let pcm = m.take_tap();
+            rec.own_sound(&pcm, m.tap_heard(), m.tap_dropped());
         }
         if lost {
             eprintln!("fleece: recording without sound");
@@ -1831,6 +1854,13 @@ fn stamp_credit(rgb: &mut [u8], w: usize, h: usize, name: &str, nick: &str, nc: 
 /// Sizes the histogram for a `rw` x `rh` picture at supersampling `ss` (0:
 /// automatic), stepping down when the video memory runs short.
 pub fn fit_histogram(gpu: &mut Gpu, rw: u32, rh: u32, ss: u32) {
+    if let Err(e) = try_histogram(gpu, rw, rh, ss) {
+        eprintln!("fleece: {e}");
+        std::process::exit(1)
+    }
+}
+
+fn try_histogram(gpu: &mut Gpu, rw: u32, rh: u32, ss: u32) -> Result<(), String> {
     let mut os = match ss {
         // 2x while the histogram (16 bytes a bucket) fits the GPU's cache;
         // past that the scattered atomics slow to memory speed
@@ -1840,15 +1870,12 @@ pub fn fit_histogram(gpu: &mut Gpu, rw: u32, rh: u32, ss: u32) {
     };
     loop {
         match gpu.resize(rw, rh, os) {
-            Ok(()) => return,
+            Ok(()) => return Ok(()),
             Err(e) if os > 1 => {
                 eprintln!("fleece: {e}; trying {}x supersampling", os / 2);
                 os /= 2;
             }
-            Err(e) => {
-                eprintln!("fleece: {e}");
-                std::process::exit(1)
-            }
+            Err(e) => return Err(e),
         }
     }
 }

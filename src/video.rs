@@ -3,7 +3,8 @@
 //! encoder at all (`.y4m`), or raw RGB24 on stdout (`-`).
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -74,7 +75,12 @@ impl Sink {
             }
         }
         args.push(path.to_string());
-        let mut child = Command::new("ffmpeg")
+        let mut cmd = Command::new("ffmpeg");
+        if live {
+            // Ctrl-C in the terminal is for fleece, which then ends the recording
+            cmd.process_group(0);
+        }
+        let mut child = cmd
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -95,6 +101,14 @@ impl Sink {
                 out.write_all(b"FRAME\n")?;
                 out.write_all(frame)
             }
+        }
+    }
+
+    /// After a failed write: whatever is left of the encoder ended.
+    fn abandon(self) {
+        if let Sink::Ffmpeg { mut child, .. } = self {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 
@@ -277,7 +291,8 @@ fn remux(path: &str, sound: Option<&Raw>, tags: &[String]) -> Result<(), String>
     }
     args.extend(tags.iter().cloned());
     args.push(tmp.clone());
-    let st = Command::new("ffmpeg").args(&args).stdin(Stdio::null()).status().map_err(|e| format!("ffmpeg: {e}"))?;
+    // (in a group of its own: Ctrl-C while it works does not cut it short)
+    let st = Command::new("ffmpeg").args(&args).stdin(Stdio::null()).process_group(0).status().map_err(|e| format!("ffmpeg: {e}"))?;
     if !st.success() {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("ffmpeg could not finish {path}"));
@@ -320,16 +335,14 @@ enum Source {
     /// what the speakers play (the default output's monitor), through parec
     Speakers(Child),
     /// fleece's own music, as it goes to the sound device: the
-    /// stereo frames so far, and when the player they are from began
-    Own { out: BufWriter<File>, frames: u64, player: Option<Instant>, failed: bool },
+    /// stereo frames so far, when the first of the player they are from was
+    /// heard, and how many of its were lost
+    Own { out: BufWriter<File>, frames: u64, player: Option<Instant>, lost: u64, failed: bool },
 }
 
 const SOUND_RATE: u32 = 48000;
 /// A display faster than this is recorded at a half, a third... of its rate.
 const MAX_FPS: f64 = 61.0;
-/// From the music being asked for by the sound device to its leaving the
-/// sound server (seconds): measured through SDL and PipeWire.
-const OWN_LATENCY: f64 = 0.045;
 
 impl Recorder {
     /// Records `w` x `h` frames off a display showing `hz` of them a second.
@@ -342,7 +355,10 @@ impl Recorder {
             .name("recorder".into())
             .spawn(move || {
                 for f in rx {
-                    sink.write(&f).map_err(|e| format!("the encoder stopped: {e}"))?;
+                    if let Err(e) = sink.write(&f) {
+                        sink.abandon();
+                        return Err(format!("the encoder stopped: {e}"));
+                    }
                 }
                 sink.finish()
             })
@@ -377,7 +393,7 @@ impl Recorder {
         let path = format!("{dir}/sound-{}-{name}.raw", std::process::id());
         let file = File::create(&path).map_err(|e| format!("{path}: {e}"))?;
         let from = match own {
-            Some(_) => Source::Own { out: BufWriter::with_capacity(1 << 16, file), frames: 0, player: None, failed: false },
+            Some(_) => Source::Own { out: BufWriter::with_capacity(1 << 16, file), frames: 0, player: None, lost: 0, failed: false },
             None => Source::Speakers(
                 Command::new("parec")
                     .args(["-d", "@DEFAULT_MONITOR@", "--raw", "--format=s16le", "--channels=2", "--latency-msec=20"])
@@ -402,22 +418,23 @@ impl Recorder {
     }
 
     /// What the music has made since the last call (interleaved stereo),
-    /// `began` when its player was asked for the first of it. The music off
-    /// for a while is silence in the file, so what follows stays where it
-    /// was heard.
-    pub fn own_sound(&mut self, pcm: &[f32], began: Option<Instant>) {
-        let Some(Sound { from: Source::Own { out, frames, player, failed }, rate, t0, .. }) = &mut self.sound else { return };
-        let mut bytes = Vec::new();
-        if let (Some(b), true) = (began, began != *player) {
+    /// `heard` when the first of its player's was, and `dropped` how many
+    /// frames of that player's were lost by now, after these. The music off
+    /// for a while, or lost, is silence in the file (skipped over: it takes
+    /// no writing), so what follows stays where it was heard.
+    pub fn own_sound(&mut self, pcm: &[f32], heard: Option<Instant>, dropped: u64) {
+        let Some(Sound { from: Source::Own { out, frames, player, lost, failed }, rate, t0, .. }) = &mut self.sound else { return };
+        if let (Some(b), true) = (heard, heard != *player) {
             let at = (b.saturating_duration_since(*t0).as_secs_f64() * *rate as f64) as u64;
             let gap = at.saturating_sub(*frames);
-            bytes.resize(gap as usize * 4, 0u8);
-            *frames += gap;
-            *player = began;
+            *failed |= silence_of(out, frames, gap);
+            (*player, *lost) = (heard, 0);
         }
-        bytes.extend(pcm.iter().flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()));
+        let bytes: Vec<u8> = pcm.iter().flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()).collect();
         *failed |= out.write_all(&bytes).is_err();
         *frames += pcm.len() as u64 / 2;
+        *failed |= silence_of(out, frames, dropped.saturating_sub(*lost));
+        *lost = (*lost).max(dropped);
     }
 
     pub fn has_sound(&self) -> bool {
@@ -484,6 +501,17 @@ impl Recorder {
             Some(Ok(r)) => r,
             _ => Err("the recorder thread failed".into()),
         };
+        if self.frames == 0 {
+            // stopped before there was a picture: no file, rather than an empty one
+            let _ = std::fs::remove_file(&self.path);
+            if let Some(s) = &self.sound {
+                let _ = std::fs::remove_file(&s.path);
+            }
+            return match video {
+                Ok(()) => Ok("Nothing recorded: it was stopped before the first frame".into()),
+                Err(e) => Err(format!("The recording failed: {e}")),
+            };
+        }
         // what the encoder left is a video whatever became of the encoder:
         // the sound and the credits go into it all the same
         let text = self.credits.write_text(&self.path);
@@ -495,18 +523,24 @@ impl Recorder {
         }
         let tags = self.credits.tags();
         let mut done = Err(String::new());
+        let mut kept = None;
         if let Some(s) = &self.sound {
-            let late = if matches!(s.from, Source::Own { .. }) { OWN_LATENCY } else { 0.0 };
-            let raw = Raw { path: &s.path, rate: s.rate, at: s.frame as f64 / self.fps + self.sound_delay + late };
+            let raw = Raw { path: &s.path, rate: s.rate, at: s.frame as f64 / self.fps + self.sound_delay };
             if std::fs::metadata(&s.path).is_ok_and(|m| m.len() > 0) {
                 done = remux(&self.path, Some(&raw), &tags);
-                if done.is_err() {
-                    sound = Err("its sound could not be put in".into());
+                if done.is_ok() {
+                    let _ = std::fs::remove_file(&s.path);
+                } else {
+                    // kept beside the video, to be put in by hand (the disk full, say)
+                    let to = format!("{}.sound-s16le-{}-stereo.raw", self.path, s.rate);
+                    let at = if std::fs::rename(&s.path, &to).is_ok() { to } else { s.path.clone() };
+                    sound = Err(format!("its sound could not be put in: it is in {}", home(&at)));
+                    kept = Some(at);
                 }
             } else {
+                let _ = std::fs::remove_file(&s.path);
                 sound = Err("it has no sound: none came".into());
             }
-            let _ = std::fs::remove_file(&s.path);
         }
         if done.is_err() {
             done = remux(&self.path, None, &tags);
@@ -520,19 +554,37 @@ impl Recorder {
                     Err(e) => Ok(format!("Recorded {what}, but {e}")),
                 }
             }
-            (Err(e), Ok(())) => Err(format!("The recording ended early ({e}): up to {what} kept")),
+            (Err(e), Ok(())) => {
+                let but = sound.err().map(|s| format!(", but {s}")).unwrap_or_default();
+                Err(format!("The recording ended early ({e}): up to {what} kept{but}"))
+            }
             (Err(e), Err(_)) => {
                 // a file's header alone, from an encoder gone at once, is no video
                 if std::fs::metadata(&self.path).map_or(0, |m| m.len()) < 1024 {
                     let _ = std::fs::remove_file(&self.path);
                     let _ = std::fs::remove_file(format!("{}.credits.txt", self.path));
+                    // nor is its sound of use alone
+                    if let Some(at) = kept {
+                        let _ = std::fs::remove_file(at);
+                    }
+                    return Err(format!("The recording failed: {e}"));
                 }
-                Err(format!("The recording failed: {e}"))
+                let but = sound.err().map(|s| format!("; {s}")).unwrap_or_default();
+                Err(format!("The recording failed: {e}{but}"))
             }
             // the video as the encoder left it, whole
-            (Ok(()), Err(e)) => Err(format!("Recorded {what}, but without its sound and credits: {e}")),
+            (Ok(()), Err(e)) => {
+                let but = sound.err().unwrap_or(e);
+                Err(format!("Recorded {what}, but it could not be finished: {but}"))
+            }
         }
     }
+}
+
+/// Leaves `n` frames of silence in a raw sound file; whether that failed.
+fn silence_of(out: &mut BufWriter<File>, frames: &mut u64, n: u64) -> bool {
+    *frames += n;
+    n > 0 && out.seek(SeekFrom::Current(n as i64 * 4)).is_err()
 }
 
 /// `path` with the home directory as ~, to be read.
@@ -544,7 +596,8 @@ pub fn home(path: &str) -> String {
 }
 
 /// A file name in `dir` from the local time ("fleece-2026-12-24-133502.mp4"),
-/// one not taken.
+/// one not taken: the file is made here, empty, so nobody else gets the name
+/// (a second recording in the same second, another fleece).
 pub fn dated(dir: &str, what: &str, ext: &str) -> String {
     #[repr(C)]
     #[derive(Default)]
@@ -566,9 +619,16 @@ pub fn dated(dir: &str, what: &str, ext: &str) -> String {
     // SAFETY: both point at values of the C library's own layout
     unsafe { localtime_r(&t, &mut tm) };
     let base = format!("{dir}/{what}-{:04}-{:02}-{:02}-{:02}{:02}{:02}", tm.year + 1900, tm.mon + 1, tm.mday, tm.hour, tm.min, tm.sec);
-    let free = |b: &String| !std::path::Path::new(&format!("{b}.{ext}")).exists();
-    let name = std::iter::once(base.clone()).chain((2..100).map(|i| format!("{base}-{i}"))).find(free).unwrap_or(base);
-    format!("{name}.{ext}")
+    let _ = std::fs::create_dir_all(dir);
+    let mut path = format!("{base}.{ext}");
+    for i in 2.. {
+        match File::create_new(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => path = format!("{base}-{i}.{ext}"),
+            // (or it cannot be written there, as whoever writes it will say)
+            _ => break,
+        }
+    }
+    path
 }
 
 #[cfg(test)]
@@ -631,22 +691,80 @@ mod tests {
         r.offer(vec![90; 64 * 48 * 3], 120);
         let tone: Vec<f32> = (0..96000).map(|i| ((i / 2) as f32 * 0.06).sin() * 0.5).collect();
         let t0 = r.sound.as_ref().unwrap().t0;
-        r.own_sound(&tone, Some(t0));
-        r.own_sound(&[], None);
+        r.own_sound(&tone, Some(t0), 0);
+        r.own_sound(&[], None, 0);
         let second = Some(t0 + std::time::Duration::from_secs(2));
-        r.own_sound(&tone[..48000], second);
-        r.own_sound(&tone[48000..], second);
+        r.own_sound(&tone[..48000], second, 0);
+        r.own_sound(&tone[48000..], second, 0);
         let said = r.stop().join().unwrap().unwrap();
         assert!(!said.contains("but"), "{said}");
         let o = Command::new("ffmpeg").args(["-v", "error", "-i", &path, "-f", "s16le", "-ac", "1", "-ar", "8000", "-af", "aresample=async=1:first_pts=0", "-"]).output().unwrap();
         let pcm: Vec<i32> = o.stdout.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as i32).collect();
         // each tone from where it was heard, to within 10 ms
-        let near = |i: usize, to: f64| (i as f64 / 8000.0 - to - OWN_LATENCY).abs() < 0.01;
+        let near = |i: usize, to: f64| (i as f64 / 8000.0 - to).abs() < 0.01;
         let loud = |v: &i32| v.abs() > 3000;
         let gap = 12000; // 1.5 s: in the silence
         let (first, end) = (pcm.iter().position(loud).unwrap(), pcm[..gap].iter().rposition(loud).unwrap());
         let next = gap + pcm[gap..].iter().position(loud).unwrap();
         assert!(near(first, 0.0) && near(end, 1.0) && near(next, 2.0), "{first} {end} {next}");
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+    }
+
+    /// Frames the tap lost are silence, not music come early.
+    #[test]
+    fn lost_music_keeps_its_place() {
+        let path = there("lost");
+        let mut r = Recorder::start(&path, 64, 48, 30.0).unwrap();
+        r.capture_sound(Some(48000)).unwrap();
+        let t0 = r.sound.as_ref().unwrap().t0;
+        r.own_sound(&[0.5; 200], Some(t0), 0);
+        r.own_sound(&[0.5; 200], Some(t0), 300);
+        r.own_sound(&[0.5; 200], Some(t0), 300);
+        let raw = r.sound.as_ref().unwrap().path.clone();
+        let Some(Sound { from: Source::Own { out, frames, .. }, .. }) = &mut r.sound else { panic!() };
+        out.flush().unwrap();
+        assert_eq!(*frames, 600);
+        let b = std::fs::read(&raw).unwrap();
+        let on: Vec<bool> = b.chunks_exact(4).map(|f| f[1] != 0).collect();
+        assert!(on.len() == 600 && on[..200].iter().all(|&x| x) && !on[200..500].contains(&true) && on[500..].iter().all(|&x| x));
+        // and stopped with no picture, nothing is left
+        let said = r.stop().join().unwrap().unwrap();
+        assert!(said.starts_with("Nothing recorded"), "{said}");
+        assert!(!std::path::Path::new(&path).exists() && !std::path::Path::new(&raw).exists());
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+    }
+
+    /// Names asked for in the same second differ, before anything is written.
+    #[test]
+    fn dated_names_are_never_shared() {
+        let path = there("dated");
+        let dir = std::path::Path::new(&path).parent().unwrap().to_str().unwrap().to_string();
+        let mut names: Vec<String> = (0..120).map(|_| dated(&dir, "x", "mp4")).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 120);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sound that cannot be put in is kept, and said to be.
+    #[test]
+    fn sound_that_does_not_go_in_is_kept() {
+        let path = there("kept");
+        let mut r = Recorder::start(&path, 64, 48, 30.0).unwrap();
+        credited(&mut r);
+        r.capture_sound(Some(48000)).unwrap();
+        let t0 = r.sound.as_ref().unwrap().t0;
+        r.own_sound(&[0.5; 9600], Some(t0), 0);
+        r.offer(vec![90; 64 * 48 * 3], 30);
+        // where the finished file would be made, a directory stands
+        std::fs::create_dir_all(format!("{path}.finishing.mp4/x")).unwrap();
+        let said = r.stop().join().unwrap().unwrap_err();
+        // beside the video, or where it was if that is another disk
+        let kept = said.split("it is in ").nth(1).expect(&said).replacen('~', &std::env::var("HOME").unwrap_or_default(), 1);
+        assert!(kept == format!("{path}.sound-s16le-48000-stereo.raw") || kept.contains("/.cache/fleece/sound-"), "{said}");
+        assert_eq!(std::fs::metadata(&kept).unwrap().len(), 19200);
+        assert_eq!(probe(&path, "stream=nb_read_frames"), "30");
+        let _ = std::fs::remove_file(&kept);
         let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
     }
 

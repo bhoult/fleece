@@ -53,6 +53,8 @@ pub struct Opts {
     pub out: String,
     pub w: u32,
     pub h: u32,
+    /// `w` and `h` are as the window was left, perhaps on a larger screen
+    pub fit_screen: bool,
     pub seed: u32,
     pub quality: f32,
     pub cpu: bool,
@@ -219,6 +221,7 @@ fn parse_args(args: Vec<String>) -> Opts {
         out: String::new(),
         w: 1280,
         h: 720,
+        fit_screen: false,
         seed: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u32)),
         quality: 200.0,
         cpu: true,
@@ -562,6 +565,7 @@ fn parse_args(args: Vec<String>) -> Opts {
         // or as it was left, unless a size is asked for
         if let (Some(size), None, Mode::Window) = (window, render, o.mode) {
             (o.w, o.h) = size;
+            o.fit_screen = true;
         }
     }
     if quality_given && matches!(o.mode, Mode::Window | Mode::Frames) {

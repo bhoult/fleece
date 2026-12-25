@@ -1211,7 +1211,9 @@ impl Drum {
     fn choke(&mut self) {
         self.tc = t60(0.012);
         self.nc = t60(0.012);
-        self.sgc = t60(0.012);
+        if self.sm.n > 0 {
+            self.sgc = t60(0.012);
+        }
     }
 
     /// Gives way to a new hit, the pool full: faded over some 30 ms (cut
@@ -2171,6 +2173,10 @@ impl Channel {
                 *o = if doubled == 1.0 { two } else { [o[0] + (two[0] - o[0]) * doubled, o[1] + (two[1] - o[1]) * doubled] };
                 self.dw = (self.dw + 1) % CHORUS_LEN;
             }
+        }
+        if !self.sounding && self.gain_s > self.gain {
+            // left high by a piece that shut it before it had rung out
+            self.gain_s = self.gain;
         }
         let was = self.gain_s;
         // (an instrument the new piece has no part for rings out, a third of a second)
@@ -16232,21 +16238,21 @@ impl Player {
 
     /// Frames of this tap lost to a full buffer (nobody took them in time):
     /// what is taken after them comes that much too early.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn tap_dropped(&self) -> u64 {
         let t = &self.asks.tap;
         if t.begun() { t.dropped.load(Ordering::Relaxed) } else { 0 }
     }
 
-    /// When the device asked for the tap's first sample (None: not yet).
-    /// The tap's sample `n` reaches the speakers `n / TAP_RATE` seconds and
-    /// a latency after this, however late or bunched it was taken (it is
-    /// made 85 ms at a time): some 45 ms through SDL (measured to the sound
-    /// server's output; a card's or a headset's own delay comes after), some
-    /// 0.5 s through pacat (a full pipe and its 200 ms: reckoned).
-    pub fn tap_began(&self) -> Option<Instant> {
+    /// When the tap's first sample was heard (None: not begun yet); sample
+    /// `n` is `n / TAP_RATE` seconds later, however late or bunched it was
+    /// taken (it is made 85 ms at a time). That is a latency after the device
+    /// asked for it: some 45 ms through SDL (measured to the sound server's
+    /// output; a card's or a headset's own delay comes after), some 0.5 s
+    /// through pacat (a full pipe and its 200 ms: reckoned).
+    pub fn tap_heard(&self) -> Option<Instant> {
         let t = &self.asks.tap;
-        t.begun().then(|| t.born + Duration::from_nanos(t.at.load(Ordering::Relaxed)))
+        let latency = if self.device.is_some() { 45 } else { 500 };
+        t.begun().then(|| t.born + Duration::from_nanos(t.at.load(Ordering::Relaxed)) + Duration::from_millis(latency))
     }
 
     /// The volume asked for.
@@ -16694,7 +16700,7 @@ mod tests {
         const N: usize = 2 * 4096;
         let (mut a, mut b, mut c) = (vec![0.0f32; N], vec![0.0f32; N], vec![0.0f32; N]);
         let (mut want, mut got) = (Vec::new(), Vec::new());
-        assert!(player.take_tap().is_empty() && player.tap_began().is_none());
+        assert!(player.take_tap().is_empty() && player.tap_heard().is_none());
         for k in 0..300 {
             match k {
                 10 => player.tap(),
@@ -16729,7 +16735,7 @@ mod tests {
         got.extend(player.take_tap());
         assert!(m.switches == 2 && got.len() == want.len());
         assert!(got.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits()));
-        assert!(got.iter().any(|x| x.abs() > 0.1) && player.tap_dropped() == 0 && player.tap_began().is_some());
+        assert!(got.iter().any(|x| x.abs() > 0.1) && player.tap_dropped() == 0 && player.tap_heard().is_some());
         // tapped, not taken, and tapped again: only the second's
         player.tap();
         p.render(&mut a);
