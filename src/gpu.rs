@@ -12,6 +12,7 @@
 use crate::gl::*;
 use crate::sample::{MAX_SAMPLES, MAXX, NV, PICKN, Sample, THREE_D};
 use std::ffi::c_void;
+use std::sync::Arc;
 
 /// Chaos-game walkers on the GPU (256 per work group).
 pub const WALKERS: u32 = 1 << 18;
@@ -185,6 +186,14 @@ fn specialize(src: &str, ids: Option<&[i32]>) -> String {
     out
 }
 
+/// The most specialised programs kept.
+const MAX_PROGS: usize = 48;
+
+/// The program asked for the longest ago, but for one in use.
+fn longest_unasked<P>(progs: &std::collections::HashMap<Vec<i32>, (u64, P)>, in_use: impl Fn(&P) -> bool) -> Option<Vec<i32>> {
+    progs.iter().filter(|(_, (_, p))| !in_use(p)).min_by_key(|(_, (asked, _))| *asked).map(|(k, _)| k.clone())
+}
+
 struct Locs {
     rs_seed: GLint,
     mg_cpu: GLint,
@@ -213,7 +222,9 @@ pub struct Gpu {
     /// background: what a 3D flame uses until its own program is ready
     p_iter3: Prog,
     /// iterate programs specialised to a set of variations
-    progs: std::collections::HashMap<Vec<i32>, Prog>,
+    /// (with when each was last asked for, on a clock of such askings)
+    progs: std::collections::HashMap<Vec<i32>, (u64, Prog)>,
+    asked: u64,
     parallel: bool,
     iter_src: String,
     /// the program for the samples uploaded last
@@ -236,6 +247,12 @@ pub struct Gpu {
     /// the CPU histogram's sums copied to video memory
     cpu_got: GLuint,
     fence: [GLsync; 2],
+    /// the workers' jobs hold a copy each while they may write to `cpu`
+    cpu_hold: Arc<()>,
+    /// CPU histograms of sizes before that a worker had not left yet
+    retired: Vec<([GLuint; 2], Arc<()>)>,
+    /// counts the times the histograms were made anew
+    pub sized: u32,
     acc: GLuint,
     /// the fewest hits of a lit bucket per 16 x 16 tile of acc
     tiles: GLuint,
@@ -366,6 +383,7 @@ impl Gpu {
             p_iter,
             p_iter3: Prog::Failed,
             progs: std::collections::HashMap::new(),
+            asked: 0,
             parallel: false,
             iter_src,
             cur: p_iter,
@@ -385,6 +403,9 @@ impl Gpu {
             cpu_ptr: [std::ptr::null_mut(); 2],
             cpu_got: 0,
             fence: [std::ptr::null(); 2],
+            cpu_hold: Arc::new(()),
+            retired: Vec::new(),
+            sized: 0,
             acc: 0,
             tiles: 0,
             dens: 0,
@@ -515,37 +536,40 @@ impl Gpu {
     /// Starts compiling the program for these variations (if it isn't).
     pub fn prepare(&mut self, ids: &[i32]) {
         let key = Gpu::key(ids);
-        if self.progs.contains_key(&key) {
+        self.asked += 1;
+        if let Some((asked, _)) = self.progs.get_mut(&key) {
+            *asked = self.asked;
             return;
         }
-        if self.progs.len() >= 48 {
-            // forget the programs not in use
+        while self.progs.len() >= MAX_PROGS {
+            // forget the one longest not asked for, compiled, compiling or
+            // failed, but for the one in use
             let cur = self.cur.prog;
+            let Some(old) = longest_unasked(&self.progs, |p| matches!(p, Prog::Ready(ip) if ip.prog == cur)) else { break };
             let gl = &self.gl;
-            self.progs.retain(|_, p| match p {
-                Prog::Ready(ip) if ip.prog != cur => {
-                    unsafe { gl.glDeleteProgram(ip.prog) };
-                    false
-                }
-                _ => true,
-            });
+            match self.progs.remove(&old) {
+                Some((_, Prog::Ready(ip))) => unsafe { gl.glDeleteProgram(ip.prog) },
+                Some((_, Prog::Pending(p, s))) => unsafe {
+                    gl.glDeleteShader(s);
+                    gl.glDeleteProgram(p);
+                },
+                _ => {}
+            }
         }
         let src = self.iter_source(Some(&key));
         let (p, s) = self.gl.program_async(&src);
-        self.progs.insert(key, Prog::Pending(p, s));
+        self.progs.insert(key, (self.asked, Prog::Pending(p, s)));
     }
 
     /// Uses the program for exactly these variations once it is compiled,
     /// the general one until then. With `wait`, compiles it now.
     pub fn use_variations(&mut self, ids: &[i32], wait: bool) {
         let key = Gpu::key(ids);
-        if !self.progs.contains_key(&key) {
-            self.prepare(&key);
-        }
+        self.prepare(&key);
         // the general program is flat: a 3D flame uses the general 3D one
         // meanwhile, or waits for its own if that isn't ready either
         let fallback = !key.contains(&THREE_D) || self.general3_ready();
-        let entry = self.progs.get_mut(&key).unwrap();
+        let (_, entry) = self.progs.get_mut(&key).unwrap();
         if let Prog::Pending(p, s) = *entry {
             if wait || !fallback || !self.parallel || self.gl.ready(p) {
                 let t = std::time::Instant::now();
@@ -559,7 +583,7 @@ impl Gpu {
                 self.compile_ms = t.elapsed().as_secs_f32() * 1000.0;
             }
         }
-        self.cur = match (&self.progs[&key], &self.p_iter3) {
+        self.cur = match (&self.progs[&key].1, &self.p_iter3) {
             (Prog::Ready(p), _) => *p,
             (_, Prog::Ready(p3)) if key.contains(&THREE_D) => *p3,
             _ => self.p_iter,
@@ -600,6 +624,7 @@ impl Gpu {
             return Ok(());
         }
         self.free_sized();
+        self.sized += 1;
         let (bw, bh) = (w * os, h * os);
         let gl = &self.gl;
         unsafe {
@@ -671,8 +696,31 @@ impl Gpu {
         Ok(())
     }
 
-    /// Frees what `resize` allocated.
+    /// Frees the CPU histograms of sizes before that the workers have left.
+    fn free_retired(&mut self) {
+        let gl = &self.gl;
+        self.retired.retain_mut(|(b, hold)| {
+            let free = Arc::get_mut(hold).is_some();
+            if free {
+                unsafe { gl.glDeleteBuffers(2, b.as_ptr()) };
+            }
+            !free
+        });
+    }
+
+    /// How many pairs of them wait.
+    #[cfg(test)]
+    pub fn retired(&self) -> usize {
+        self.retired.len()
+    }
+
+    /// Frees what `resize` allocated; the CPU's histograms (mapped memory the
+    /// workers write to) as soon as no worker has them.
     fn free_sized(&mut self) {
+        if self.cpu[0] != 0 {
+            self.retired.push((self.cpu, std::mem::take(&mut self.cpu_hold)));
+        }
+        self.free_retired();
         let gl = &self.gl;
         unsafe {
             gl.glFinish();
@@ -680,7 +728,6 @@ impl Gpu {
                 gl.glDeleteBuffers(1, &self.hist);
                 gl.glDeleteBuffers(1, &self.tiles);
                 gl.glDeleteBuffers(1, &self.cpu_got);
-                gl.glDeleteBuffers(2, self.cpu.as_ptr());
                 for t in [self.acc, self.dens, self.out, self.glowed, self.out8] {
                     gl.glDeleteTextures(1, &t);
                 }
@@ -704,7 +751,7 @@ impl Gpu {
 
     /// The CPU histogram `i` for the workers.
     pub fn cpu_hist(&self, i: usize) -> crate::cpu::Hist {
-        crate::cpu::Hist { ptr: self.cpu_ptr[i], w: self.bw, h: self.bh }
+        crate::cpu::Hist { ptr: self.cpu_ptr[i], w: self.bw, h: self.bh, _hold: self.cpu_hold.clone() }
     }
 
     /// Blocks until the GPU has finished reading and clearing CPU histogram `i`.
@@ -840,6 +887,9 @@ impl Gpu {
     /// reuse and the GPU's for the next frame.
     pub fn merge(&mut self, cpu: Option<usize>, decay: f32) {
         self.stamp_start();
+        if !self.retired.is_empty() {
+            self.free_retired();
+        }
         let gl = &self.gl;
         unsafe {
             if let Some(i) = cpu {
@@ -1235,6 +1285,20 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn the_program_forgotten_is_the_one_longest_unused() {
+        let mut m = std::collections::HashMap::new();
+        for (i, asked) in [(0, 5), (1, 2), (2, 9), (3, 1)] {
+            m.insert(vec![i], (asked, if i == 1 { Prog::Pending(1, 1) } else { Prog::Failed }));
+        }
+        // whatever state it is in
+        assert_eq!(longest_unasked(&m, |_| false), Some(vec![3]));
+        m.remove(&vec![3]);
+        assert_eq!(longest_unasked(&m, |_| false), Some(vec![1]));
+        assert_eq!(longest_unasked(&m, |p| matches!(p, Prog::Pending(..))), Some(vec![0]));
+        assert_eq!(longest_unasked(&m, |_| true), None);
     }
 
     #[test]

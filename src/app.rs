@@ -128,8 +128,10 @@ const LEVEL_MAX_SATURATED: f64 = 0.10;
 const SUPERSAMPLES: [u32; 4] = [0, 1, 2, 4];
 
 pub struct App {
-    pub win: Window,
+    // (dropped in this order: the workers write to the histograms of the
+    // window's GL context until the renderer has joined them)
     pub r: Renderer,
+    pub win: Window,
     pub show: Show,
     samples: Vec<Sample>,
     /// GPU rounds per frame (adapted to the frame time)
@@ -509,6 +511,7 @@ impl App {
             .map(|d| d as f32)
             .or(self.target_q.map(|q| ((q * self.rw as f32 * self.rh as f32) / per_round).ceil().clamp(1.0, 4096.0)))
             .unwrap_or(self.dispatches);
+        self.r.in_parts = !self.paused && (fixed.is_some() || self.target_q.is_some());
         let st = self.r.step(&self.samples, tone, ppu * ppu, d, keep, false);
         if fixed.is_none() && self.target_q.is_none() {
             self.adapt();
