@@ -520,6 +520,23 @@ impl Song {
         s.dly.target = (self.step_len() * 3.0) as f32;
     }
 
+    /// The tempo and the 16ths of a bar of section `sec`, not begun yet;
+    /// `bpm`: the tempo before it (the outro keeps it, and the tune's meter).
+    pub(super) fn celtic_ahead(&self, sec: usize, bpm: f64) -> (f64, u32) {
+        let tune = &self.ce.tunes[self.celtic_tune(sec)];
+        (if self.plan[sec].kind == OUTRO { bpm } else { tune.bpm }, ct_meter(tune.ty).0)
+    }
+
+    pub(super) fn celtic_beat_ahead(&self, sec: usize) -> u32 {
+        ct_meter(self.ce.tunes[self.celtic_tune(sec)].ty).1
+    }
+
+    /// The tune section `sec` plays: the outro's is the one before it.
+    fn celtic_tune(&self, sec: usize) -> usize {
+        let sec = if self.plan[sec].kind == OUTRO && sec > self.sec { sec - 1 } else { sec };
+        if sec <= self.sec { self.ce.cur } else { self.ce.map[sec].tune }
+    }
+
     /// A Celtic section begins: the tune's meter and tempo (a new tune's
     /// lift), the tune this time through (more ornaments each time, a bar
     /// varied on the repeats), the second and third instruments' ways

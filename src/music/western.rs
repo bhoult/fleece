@@ -663,6 +663,13 @@ impl Song {
         self.wn.bars = bars;
     }
 
+    /// The tempo and the 16ths of bar `k` of section `sec`, not begun yet.
+    pub(super) fn western_ahead(&self, sec: usize, k: u32) -> (f64, u32) {
+        let p = self.wn.map[sec];
+        let long = p.part == WP_END && k + 1 == self.plan[sec].bars;
+        (self.wn.bpm0 * p.pace as f64, self.wn.bar_steps * if long { 2 } else { 1 })
+    }
+
     /// A bar of the Western.
     pub(super) fn western(&mut self, s: &mut Synth, b: &mut Bar, sec: Sec, m: u32) {
         let p = self.wn.map[self.sec];

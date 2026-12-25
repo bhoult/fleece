@@ -125,6 +125,7 @@ mod celtic;
 mod indonesian;
 mod levels;
 mod phrasing;
+pub mod score;
 mod starconflict;
 mod styled;
 mod styles;
@@ -15708,6 +15709,8 @@ struct Engine {
     /// switched away from: it writes and plays nothing more, its sounds
     /// ringing out under the crossfade (two beats never run together)
     done: bool,
+    /// bars begun
+    bars: u64,
 }
 
 impl Engine {
@@ -15720,7 +15723,7 @@ impl Engine {
             syn.tune(&t);
         }
         let song = Song::with(genre, seed, &mut syn, PLAYED);
-        Engine { genre, syn, song, ev: Vec::with_capacity(1024), evi: 0, t: 0, pos: 0.0, cur: (0.0, 1.0), done: false }
+        Engine { genre, syn, song, ev: Vec::with_capacity(1024), evi: 0, t: 0, pos: 0.0, cur: (0.0, 1.0), done: false, bars: 0 }
     }
 
     /// Fills `out` (interleaved stereo).
@@ -15742,6 +15745,7 @@ impl Engine {
                 let len = self.song.bar(&mut self.syn, start, &mut self.ev);
                 self.ev[self.evi..].sort_by_key(|e| e.0);
                 self.cur = (start, len);
+                self.bars += 1;
                 self.pos += len;
                 continue;
             }
@@ -15916,6 +15920,8 @@ struct Asks {
     /// again if it is held)
     now: std::sync::Mutex<Option<Brief>>,
     tap: Tap,
+    /// the score: the bars playing and planned
+    sheet: score::Sheet,
 }
 
 /// How many samples a tap holds (11 s of stereo, 4 MB): a take a frame, or
@@ -16003,6 +16009,8 @@ struct Maker {
     vol: Option<f32>,
     /// the piece last told
     told: Option<Brief>,
+    /// publishes the score
+    scribe: score::Scribe,
 }
 
 /// How long the volume takes over most (63 %) of a change, in samples (15 ms).
@@ -16010,7 +16018,7 @@ const VOL_GLIDE: f32 = 0.015 * SR;
 
 impl Maker {
     fn new(genre: usize, seed: u64, asks: Arc<Asks>) -> Maker {
-        Maker { mix: Mix::new(genre, seed), asks, vol: None, told: None }
+        Maker { mix: Mix::new(genre, seed), asks, vol: None, told: None, scribe: score::Scribe::new() }
     }
 
     fn render(&mut self, out: &mut [f32]) {
@@ -16019,6 +16027,8 @@ impl Maker {
         let t = Instant::now();
         self.mix.render(out);
         self.asks.tap.put(out, t);
+        let at = t.saturating_duration_since(self.asks.tap.born).as_secs_f64();
+        self.scribe.note(&self.mix, out.len() / 2, at, &self.asks.sheet);
         glide(&mut self.vol, f32::from_bits(self.asks.volume.load(Ordering::Relaxed)), out);
         let piece = self.mix.next.as_ref().unwrap_or(&self.mix.cur).song.log.last().copied();
         if piece != self.told
@@ -16108,6 +16118,7 @@ impl Player {
             volume: AtomicU32::new(volume_bits(volume)),
             now: std::sync::Mutex::new(None),
             tap: Tap::new(),
+            sheet: score::Sheet::new(),
         })
     }
 
@@ -16251,8 +16262,12 @@ impl Player {
     /// through pacat (a full pipe and its 200 ms: reckoned).
     pub fn tap_heard(&self) -> Option<Instant> {
         let t = &self.asks.tap;
-        let latency = if self.device.is_some() { 45 } else { 500 };
-        t.begun().then(|| t.born + Duration::from_nanos(t.at.load(Ordering::Relaxed)) + Duration::from_millis(latency))
+        t.begun().then(|| t.born + Duration::from_nanos(t.at.load(Ordering::Relaxed)) + self.latency())
+    }
+
+    /// From a sample asked for to its being heard (see `tap_heard`).
+    fn latency(&self) -> Duration {
+        Duration::from_millis(if self.device.is_some() { 45 } else { 500 })
     }
 
     /// The volume asked for.
@@ -16352,13 +16367,20 @@ fn end_in(song: &mut Song, genre: usize, secs: f64) {
     song.end_at((secs - tail).max(0.0) * RATE as f64, (tail - 1.0).clamp(0.5, 2.5) * RATE as f64);
 }
 
+/// What `render_wav` made.
+pub struct Made {
+    /// where a natural ending's last bar ended (seconds), None when it was
+    /// faded instead (or cut)
+    pub end: Option<f64>,
+    /// every bar as played
+    pub score: Vec<score::ScoreBar>,
+}
+
 /// Renders `secs` seconds of the music `genre` (an id) with `seed` to a
 /// 16-bit stereo 48 kHz WAV (deterministic for a given genre and seed),
 /// ending as `ending` says (but for a cut, 0.1 s of silence after: a video's
-/// soundtrack not the shorter stream), faded in over `fade_in` seconds. Ok:
-/// where a natural ending's last bar ended (seconds), None when it was faded
-/// instead (or cut).
-pub fn render_wav(genre: usize, seed: u64, secs: f64, path: &str, ending: Ending, fade_in: f64) -> Result<Option<f64>, String> {
+/// soundtrack not the shorter stream), faded in over `fade_in` seconds.
+pub fn render_wav(genre: usize, seed: u64, secs: f64, path: &str, ending: Ending, fade_in: f64) -> Result<Made, String> {
     let pad = if ending == Ending::Cut { 0.0 } else { 0.1 };
     let end = (secs.max(0.0) * RATE as f64).round() as usize;
     let frames = (end as f64 + pad * RATE as f64).round() as usize;
@@ -16380,12 +16402,14 @@ pub fn render_wav(genre: usize, seed: u64, secs: f64, path: &str, ending: Ending
     if ending == Ending::Natural {
         end_in(&mut mix.cur.song, genre, secs);
     }
+    let mut keeper = score::Keeper::new();
     let mut f = vec![0.0f32; 2 * CHUNK];
     let mut left = frames;
     let mut t = 0usize;
     while left > 0 {
         let n = left.min(CHUNK);
         mix.render(&mut f[..2 * n]);
+        keeper.note(&mix, n);
         for (k, x) in f[..2 * n].iter().enumerate() {
             let g = if fade_in > 0.0 { smooth((t + k / 2) as f64 / (fade_in * RATE as f64)) } else { 1.0 };
             data.extend_from_slice(&to_i16(x * g).to_le_bytes());
@@ -16413,7 +16437,7 @@ pub fn render_wav(genre: usize, seed: u64, secs: f64, path: &str, ending: Ending
         }
     }
     std::fs::write(path, data).map_err(|e| format!("{path}: {e}"))?;
-    Ok(if ending == Ending::Natural { done } else { None })
+    Ok(Made { end: if ending == Ending::Natural { done } else { None }, score: keeper.bars })
 }
 
 /// A smoothstep from 0 (at 0) to 1 (at 1).
@@ -16539,7 +16563,7 @@ pub fn cli(args: &[String], seed: u64, ending: Ending, fade_in: f64) {
     samples::load_now();
     let t0 = Instant::now();
     let done = match render_wav(genre, seed, secs, path, ending, fade_in) {
-        Ok(d) => d,
+        Ok(m) => m.end,
         Err(e) => {
             eprintln!("fleece: {e}");
             std::process::exit(1);

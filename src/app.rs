@@ -9,6 +9,7 @@ use crate::sample::Sample;
 use crate::sdl::{self, Window};
 use crate::show::{self, Look, Show};
 use crate::{Opts, png, tone_of};
+use crate::music::score::ScoreBar;
 use std::time::{Duration, Instant};
 
 /// Time samples per frame (motion blur) and the shutter in Electric Sheep frames.
@@ -246,6 +247,11 @@ pub struct App {
     audio: Option<crate::audio::Audio>,
     track: Option<(Vec<crate::audio::Levels>, f64)>,
     track_t: f64,
+    /// the bars of the soundtrack fleece made (as played; else none), and
+    /// those around now of the music playing or in the video, in seconds
+    /// from now as heard
+    track_score: Vec<ScoreBar>,
+    score: Vec<ScoreBar>,
     /// music fleece makes and plays (N), its seed, and the secondary genre
     /// (J) drumming for the primary one
     music: Option<crate::music::Player>,
@@ -389,6 +395,8 @@ impl App {
             audio: None,
             track: None,
             track_t: 0.0,
+            track_score: Vec::new(),
+            score: Vec::new(),
             music: None,
             music_seed: o.seed as u64,
             music_with: None,
@@ -2030,7 +2038,10 @@ pub fn video(o: &Opts) {
             // the recorded instruments first: a seed's music the same every time
             crate::samples::load_now();
             match crate::music::render_wav(g, o.seed as u64, secs, &path, ending, 0.5 * fade) {
-                Ok(d) => music_end = d,
+                Ok(m) => {
+                    music_end = m.end;
+                    app.track_score = m.score;
+                }
                 Err(e) => {
                     eprintln!("fleece: music: {e}");
                     std::process::exit(1)

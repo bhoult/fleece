@@ -579,6 +579,20 @@ impl Song {
         x.bpm0 + (x.bpm1 - x.bpm0) * f
     }
 
+    /// The tempo of bar `k` of section `sec`, this one or one to come; `bpm`:
+    /// the tempo before it (an ending slows down from the one it finds: from
+    /// its first bar's on, as `idn_tempo` has it).
+    pub(super) fn idn_ahead(&self, sec: usize, k: u32, bpm: f64) -> f64 {
+        let ends = matches!(self.idn.map[sec].part, PT_SUWUK | PT_END);
+        if sec == self.sec || !ends {
+            return self.idn_tempo(sec, k);
+        }
+        // undone and done again: bar k - 1's share of the way, then bar k's
+        let n = (self.plan[sec].bars.max(2) - 1) as f64;
+        let part = |i: u32| 1.0 - 0.28 * ((i as f64).min(n) / n).powf(1.5);
+        if k == 0 { bpm } else { bpm / part(k - 1) * part(k) }
+    }
+
     /// A bar of gamelan.
     pub(super) fn indonesian(&mut self, s: &mut Synth, b: &mut Bar, sec: Sec, m: u32) {
         let x = self.idn.map[self.sec];
