@@ -1765,6 +1765,9 @@ struct Fx {
     hz: [f32; 2],
     n: Noise,
     n2: Noise,
+    /// the hiss's own where there is no crackle (the others' streams go on
+    /// as they were)
+    n3: Noise,
 }
 
 impl Fx {
@@ -1792,6 +1795,7 @@ impl Fx {
             hz: [0.0; 2],
             n: Noise(0x1234_5679),
             n2: Noise(0x0BAD_F00D),
+            n3: Noise(0x5EED_4155),
         }
     }
 
@@ -1868,6 +1872,14 @@ impl Fx {
                 self.hz[1] += (self.n2.next() - self.hz[1]) * 0.3;
                 o[0] += c * (1.0 - self.pan) + self.hz[0] * self.hiss;
                 o[1] += c * (1.0 + self.pan) + self.hz[1] * self.hiss;
+            }
+        } else if self.hiss > 0.0 {
+            any = true;
+            for o in buf.iter_mut() {
+                for (z, o) in self.hz.iter_mut().zip(o) {
+                    *z += (self.n3.next() - *z) * 0.3;
+                    *o += *z * self.hiss;
+                }
             }
         }
         any
