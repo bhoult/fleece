@@ -1241,10 +1241,18 @@ fn tastefit(o: &Opts) {
 mod tests {
     use super::*;
 
+    /// SDL's video opens and quits for the whole process, from one thread at a
+    /// time: the tests with a window take turns.
+    fn one_window() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The CPU alone lights the picture, and its hits arrive in acc.
     #[test]
     #[ignore = "needs a GPU: cargo test --release --bin fleece the_cpu_alone -- --ignored"]
     fn the_cpu_alone_lights_the_picture() {
+        let _turn = one_window();
         let (w, h) = (320u32, 180u32);
         let (_win, gpu) = open_gl(w, h, true);
         let mut r = Renderer::new(gpu, 2);
@@ -1279,6 +1287,7 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU: cargo test --release --bin fleece the_cpu_alone -- --ignored"]
     fn the_cpu_alone_outlives_a_resize() {
+        let _turn = one_window();
         let (_win, gpu) = open_gl(320, 180, true);
         let mut r = Renderer::new(gpu, 3);
         let mut g = Genome::random(7);
@@ -1313,6 +1322,7 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU: cargo test --release --bin fleece the_cpu_alone -- --ignored"]
     fn the_cpu_alone_and_long_frames() {
+        let _turn = one_window();
         let (w, h) = (320u32, 180u32);
         let (_win, gpu) = open_gl(w, h, true);
         let mut r = Renderer::new(gpu, 2);
