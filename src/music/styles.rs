@@ -291,9 +291,18 @@ fn kit_bossa_snare(r: &mut Rng) -> Vec<DrumPatch> {
     named(vec![kit_brush(r)[0], side_stick(r)], &[0, IS_STICK])
 }
 
-/// The 808's kick, clap and hats; the 909's.
+/// The 808's clap and a side stick.
 fn kit_clap_rim(r: &mut Rng) -> Vec<DrumPatch> {
-    vec![kit_clap_808(r)[0], side_stick(r)]
+    named(vec![kit_clap_808(r)[0], side_stick(r)], &[0, IS_STICK])
+}
+
+/// The 808's clap in both places: a dance style's claps on the backbeat
+/// (kind 1), and its builds' and fills' rolls (kind 0).
+fn kit_claps(r: &mut Rng) -> Vec<DrumPatch> {
+    let clap = kit_clap_808(r)[0];
+    // (a side stick's draws, as `kit_clap_rim`: what is drawn after stays)
+    let _ = side_stick(r);
+    named(vec![clap; 2], &[0, IS_CLAP])
 }
 
 /// A tabla's strokes (the hand drums' recordings near them): na (the small
@@ -1790,7 +1799,7 @@ const NO_ELECTRO: Style = Style {
 
 const TE_KITS: &[KitRow] = &[
     (CH_KICK, kit_kick_909, 0.9, 0.0, 0.0),
-    (CH_SNARE, kit_clap_rim, 0.6, 0.0, 0.15),
+    (CH_SNARE, kit_claps, 0.6, 0.0, 0.15),
     (CH_HAT, kit_hats_909, 0.55, 0.2, 0.05),
     (CH_PERC, kit_shaker, 0.4, -0.25, 0.05),
     (CH_CYM, kit_cymbals, 0.22, -0.2, 0.15),
@@ -2923,6 +2932,7 @@ const CO_TECH: Style = Style {
     },
     balance: &[
         (CH_KICK, -8.0),
+        (CH_SNARE, 6.0),
         (CH_HAT, 0.7),
         (CH_BASS, 11.7),
         (CH_PAD, 10.8),
