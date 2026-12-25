@@ -10,7 +10,6 @@ pub const INTRO: u8 = super::INTRO;
 pub const BUILD: u8 = super::BUILD;
 pub const MAIN: u8 = super::MAIN;
 pub const BREAK: u8 = super::BREAK;
-pub const OUTRO: u8 = super::OUTRO;
 
 /// What a bar begins: nothing but itself, a phrase of four, a phrase of
 /// eight, a section.

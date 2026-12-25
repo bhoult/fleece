@@ -255,6 +255,8 @@ pub struct App {
     score: Vec<ScoreBar>,
     accents: Accents,
     conduct_log: bool,
+    /// from a frame made to its being seen (seconds), for the score
+    lead: f64,
     /// music fleece makes and plays (N), its seed, and the secondary genre
     /// (J) drumming for the primary one
     music: Option<crate::music::Player>,
@@ -401,6 +403,7 @@ impl App {
             track_score: Vec::new(),
             score: Vec::new(),
             accents: Accents::new(),
+            lead: 0.03,
             conduct_log: std::env::var_os("FLEECE_CONDUCT_LOG").is_some(),
             music: None,
             music_seed: o.seed as u64,
@@ -612,8 +615,9 @@ impl App {
         } else if let Some(m) = &self.music
             && m.score(&mut self.score)
         {
-            let lead = (1.5 * dt).min(0.1);
-            self.score.iter_mut().for_each(|b| b.at -= lead);
+            // (a frame and a half, evened out: it moves no morph about)
+            self.lead += ((1.5 * dt).min(0.1) - self.lead) * 0.05;
+            self.score.iter_mut().for_each(|b| b.at -= self.lead);
         }
     }
 
@@ -624,7 +628,7 @@ impl App {
         let what = near.map_or("no phrase near".into(), |b| {
             format!("{:+.0} ms from bar {} of section {} (kind {}, grade {})", -1000.0 * b.at, b.bar, b.sec, b.kind, b.grade)
         });
-        eprintln!("conduct: sheep {} arrived{}, the last stayed {stayed:.1} s, {what}", self.show.cur.id, if aimed { " timed" } else { "" });
+        eprintln!("conduct: sheep {} arrived{}, the last stayed {stayed:.1} s, {what}, {:.0} fps", self.show.cur.id, if aimed { " timed" } else { "" }, self.fps);
     }
 
     /// Keeps the GPU's work on a frame at `budget` of the display's frame
