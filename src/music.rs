@@ -657,6 +657,8 @@ struct Voice {
     kc: f32,
     klp: f32,
     kfb: f32,
+    /// a slide on it: its length following the note's
+    retune: bool,
     /// a sounding voice restarted on another source (a string re-plucked, a
     /// stolen voice of another kind): its output carried over the jump, the
     /// last sample, an offset decaying from it, whether one is due
@@ -700,6 +702,7 @@ const VOICE: Voice = Voice {
     kc: 0.5,
     klp: 0.0,
     kfb: 0.0,
+    retune: false,
     last: [0.0; 2],
     off: [0.0; 2],
     fix: false,
@@ -731,6 +734,7 @@ impl Voice {
             self.hold = len;
             self.vel = vel;
             self.accent = accent;
+            self.retune = true;
             return;
         }
         let fresh = !self.on;
@@ -787,10 +791,9 @@ impl Voice {
             // the string: a delay a period long (less its loop filter's lag),
             // losing -60 dB over `ks` seconds, plucked with a burst of noise
             // as bright as its tone (added to what still rings: no click)
-            let f = mtof(note);
             self.kc = 0.25 + 0.7 * p.ks_tone;
-            self.klen = (SR / f - (1.0 - self.kc) / self.kc).clamp(2.0, (KS_LEN - 2) as f32);
-            self.kfb = (-6.9 / (f * p.ks.max(0.01))).exp();
+            self.retune = false;
+            (self.klen, self.kfb) = self.string(note);
             let n = self.klen.ceil() as usize;
             let ce = 0.15 + 0.8 * p.ks_tone;
             let amp = 1.4 / ce.sqrt();
@@ -824,6 +827,13 @@ impl Voice {
         self.fme2 = self.fme;
         self.fmc = t60(p.fm_dec);
         self.fmc2 = t60(p.fm2_dec);
+    }
+
+    /// The plucked string's delay and its loss each time round, at `note`.
+    fn string(&self, note: f32) -> (f32, f32) {
+        let f = mtof(note);
+        let len = (SR / f - (1.0 - self.kc) / self.kc).clamp(2.0, (KS_LEN - 2) as f32);
+        (len, (-6.9 / (f * self.p.ks.max(0.01))).exp())
     }
 
     /// One sample out, carried over a restart's jump when one is due.
@@ -932,7 +942,16 @@ impl Voice {
                 self.amp.level = 0.0;
             }
         } else if p.ks > 0.0 {
+            // slid to another note, the string is stopped there: its length
+            // follows the glide, drawn straight across the block (no click)
+            let mut dk = 0.0;
+            if self.retune {
+                let (len, fb) = self.string(self.note);
+                (dk, self.kfb) = ((len - self.klen) / nf, fb);
+                self.retune = self.note != self.target;
+            }
             for o in buf.iter_mut() {
+                self.klen += dk;
                 let rp = self.ki as f32 + KS_LEN as f32 - self.klen;
                 let i0 = rp as usize;
                 let fr = rp - i0 as f32;
