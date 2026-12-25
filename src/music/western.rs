@@ -325,14 +325,17 @@ fn wn_kit_perc_synth(r: &mut Rng) -> Vec<DrumPatch> {
 
 fn wn_kit_perc(r: &mut Rng) -> Vec<DrumPatch> {
     let v = wn_kit_perc_synth(r);
-    rec_kit(
-        v,
-        &[
-            samples::multi("anvil", "hit"),
-            samples::multi("whip", "crack"),
-            samples::gm("Castanets"),
-            samples::multi("bell_tree", "stroke"),
-        ],
+    named(
+        rec_kit(
+            v,
+            &[
+                samples::multi("anvil", "hit"),
+                samples::multi("whip", "crack"),
+                samples::gm("Castanets"),
+                samples::multi("bell_tree", "stroke"),
+            ],
+        ),
+        &[IS_ANVIL, IS_WHIP, IS_CASTANETS, IS_BELL_TREE],
     )
 }
 
@@ -344,7 +347,10 @@ fn wn_kit_cym_synth(r: &mut Rng) -> Vec<DrumPatch> {
 }
 
 fn wn_kit_cym(r: &mut Rng) -> Vec<DrumPatch> {
-    rec_kit(wn_kit_cym_synth(r), &[samples::multi("vibraslap", "rattle"), samples::multi("gong", "ring")])
+    named(
+        rec_kit(wn_kit_cym_synth(r), &[samples::multi("vibraslap", "rattle"), samples::multi("gong", "ring")]),
+        &[IS_VIBRASLAP, IS_GONG],
+    )
 }
 
 fn wn_kit_snare(r: &mut Rng) -> Vec<DrumPatch> {

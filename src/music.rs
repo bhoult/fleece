@@ -1103,6 +1103,8 @@ struct DrumPatch {
     /// synthesiser's): played once through in place of the tone and the
     /// noise (the gate and the loops ignored), then `drive` and `gain`
     samp: u16,
+    /// what it is, where that is not what its place in the kit says (`hit_is`)
+    is: u8,
 }
 
 const DRUM: DrumPatch = DrumPatch {
@@ -1126,6 +1128,7 @@ const DRUM: DrumPatch = DrumPatch {
     drive: 0.0,
     gain: 1.0,
     samp: 0,
+    is: 0,
 };
 
 /// The 808's cymbal oscillators, Hz.
@@ -1913,6 +1916,68 @@ const TOM_LO: u8 = 1;
 const TOM_MID: u8 = 2;
 const TOM_HI: u8 = 3;
 const SHAKER: u8 = 4;
+
+/// What a drum's hit is (`DrumPatch::is`; 0: what its place says).
+const IS_CRASH: u8 = 1;
+const IS_RIDE: u8 = 2;
+const IS_SWELL: u8 = 3;
+const IS_GONG: u8 = 4;
+const IS_VIBRASLAP: u8 = 5;
+const IS_BACKBEAT: u8 = 6;
+const IS_SOFT: u8 = 7;
+const IS_STICK: u8 = 8;
+const IS_CLAP: u8 = 9;
+/// (and the toms after it, as `RIM`, `TOM_LO`, `TOM_MID`, `TOM_HI`)
+const IS_RIM: u8 = 10;
+const IS_SHAKER: u8 = 14;
+const IS_DING: u8 = 15;
+const IS_WOODBLOCK: u8 = 16;
+const IS_ANVIL: u8 = 17;
+const IS_WHIP: u8 = 18;
+const IS_CASTANETS: u8 = 19;
+const IS_BELL_TREE: u8 = 20;
+const IS_KETUK: u8 = 21;
+const IS_KEMPYANG: u8 = 22;
+
+/// A kit whose hits are not what their places say, each named (0: it is).
+fn named(mut v: Vec<DrumPatch>, is: &[u8]) -> Vec<DrumPatch> {
+    for (d, &is) in v.iter_mut().zip(is) {
+        d.is = is;
+    }
+    v
+}
+
+/// What the hit in place `k` of `kit` is on drum channel `ch`: its name, or
+/// its place's: a crash and a ride; a backbeat and its soft strokes; a rim,
+/// three toms and a shaker.
+fn hit_is(ch: usize, kit: &[DrumPatch], k: usize) -> u8 {
+    match (kit[k].is, ch) {
+        (0, CH_CYM) => [IS_CRASH, IS_RIDE][k.min(1)],
+        (0, CH_SNARE) => [IS_BACKBEAT, IS_SOFT][k.min(1)],
+        (0, _) => IS_RIM + k.min(SHAKER as usize) as u8,
+        (is, _) => is,
+    }
+}
+
+/// The kit `alt` as a drummer whose own is `own` can play it: each hit in the
+/// place where the drummer's lines look for it, and the drummer's own where
+/// `alt` has none (a ride's line played on a kit whose second cymbal is a gong
+/// was a gong on every eighth). A crash may stand for a gong, one stroke where
+/// a phrase turns (the drummer's gong in every section would push the band 0.8
+/// dB down in the leveller). The kick has one meaning, and whatever keeps
+/// time in the hats' place (a shaker, a triangle) is meant to.
+fn fitted(ch: usize, own: &[DrumPatch], alt: Vec<DrumPatch>) -> Vec<DrumPatch> {
+    if !matches!(ch, CH_SNARE | CH_PERC | CH_CYM) {
+        return alt;
+    }
+    let place = |k: usize| {
+        let is = hit_is(ch, own, k);
+        let find = |is: u8| (0..alt.len()).find(|&j| hit_is(ch, &alt, j) == is);
+        let here = k < alt.len() && hit_is(ch, &alt, k) == is;
+        Some(k).filter(|_| here).or_else(|| find(is)).or_else(|| if is == IS_GONG { find(IS_CRASH) } else { None })
+    };
+    (0..own.len()).map(|k| place(k).map_or(own[k], |j| DrumPatch { is: hit_is(ch, own, k), ..alt[j] })).collect()
+}
 
 /// What the composer asks of the synthesiser.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -6960,7 +7025,7 @@ impl Song {
                 (Some(a), None) | (None, Some(a)) => a,
                 (None, None) => continue,
             };
-            self.band.kit(r, s, c, pal);
+            self.band.kit_fitted(r, s, c, pal);
         }
     }
 
@@ -9130,15 +9195,18 @@ fn kit_bones_synth(r: &mut Rng) -> Vec<DrumPatch> {
 /// The bones (castanets' recording), the frame drum's strokes, finger
 /// cymbals, a shaker.
 fn kit_bones(r: &mut Rng) -> Vec<DrumPatch> {
-    rec_kit_db(
-        kit_bones_synth(r),
-        &[
-            (samples::gm("Castanets"), -7.9),
-            frame_drum(1, 4.9),
-            frame_drum(2, 3.5),
-            finger_cymbals(7.1),
-            shaker_rec(0, -10.2),
-        ],
+    named(
+        rec_kit_db(
+            kit_bones_synth(r),
+            &[
+                (samples::gm("Castanets"), -7.9),
+                frame_drum(1, 4.9),
+                frame_drum(2, 3.5),
+                finger_cymbals(7.1),
+                shaker_rec(0, -10.2),
+            ],
+        ),
+        &[0, 0, 0, IS_DING],
     )
 }
 
@@ -11190,6 +11258,14 @@ impl Band {
         let [a, b] = if r.bit_chance() { [orig, alt] } else { [alt, orig] };
         self.kits.push((ch, [a, b]));
     }
+
+    /// `kit`, for a mix's drummer: the other kit's hits where its lines look for them.
+    fn kit_fitted(&mut self, r: &mut Rng, s: &Synth, ch: usize, kits: &[(&str, MakeKit)]) {
+        let orig = s.ch[ch].drums.clone();
+        let alt = fitted(ch, &orig, (r.pick(kits).1)(r));
+        let [a, b] = if r.bit_chance() { [orig, alt] } else { [alt, orig] };
+        self.kits.push((ch, [a, b]));
+    }
 }
 
 // -- pads
@@ -12902,7 +12978,7 @@ fn kit_shaker_synth(r: &mut Rng) -> Vec<DrumPatch> {
 }
 
 fn kit_shaker(r: &mut Rng) -> Vec<DrumPatch> {
-    rec_kit_db(kit_shaker_synth(r), &[shaker_rec(0, -9.2), shaker_rec(1, -9.2)])
+    named(rec_kit_db(kit_shaker_synth(r), &[shaker_rec(0, -9.2), shaker_rec(1, -9.2)]), &[IS_SHAKER, IS_SHAKER])
 }
 fn kit_tambourine_synth(r: &mut Rng) -> Vec<DrumPatch> {
     let c = DrumPatch {
@@ -13021,7 +13097,10 @@ fn kit_perc_metal(r: &mut Rng) -> Vec<DrumPatch> {
     // (spectral centroid) and decay (45, 48, 50), and a woodblock; +1.1 dB
     // (techno +1.7, synthwave +0.5)
     let keys = [56, 45, 48, 50, 76].map(|k| samples::drum("TR-808", k));
-    kit_trim(rec_kit(vec![cow, tom(base), tom(base * 1.4), tom(base * 1.9), wood], &keys), 1.1)
+    named(
+        kit_trim(rec_kit(vec![cow, tom(base), tom(base * 1.4), tom(base * 1.9), wood], &keys), 1.1),
+        &[0, 0, 0, 0, IS_WOODBLOCK],
+    )
 }
 fn kit_spoons_synth(r: &mut Rng) -> Vec<DrumPatch> {
     // spoons (two clicks), a frame drum's rim, finger cymbals
@@ -13055,15 +13134,18 @@ fn kit_spoons_synth(r: &mut Rng) -> Vec<DrumPatch> {
 /// The spoons (castanets' recording), the frame drum's strokes, finger
 /// cymbals, a shaker.
 fn kit_spoons(r: &mut Rng) -> Vec<DrumPatch> {
-    rec_kit_db(
-        kit_spoons_synth(r),
-        &[
-            (samples::drum("Standard", 85), -2.8),
-            frame_drum(1, 4.9),
-            frame_drum(2, 3.5),
-            finger_cymbals(7.1),
-            shaker_rec(0, -10.2),
-        ],
+    named(
+        rec_kit_db(
+            kit_spoons_synth(r),
+            &[
+                (samples::drum("Standard", 85), -2.8),
+                frame_drum(1, 4.9),
+                frame_drum(2, 3.5),
+                finger_cymbals(7.1),
+                shaker_rec(0, -10.2),
+            ],
+        ),
+        &[0, 0, 0, IS_DING],
     )
 }
 

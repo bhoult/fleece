@@ -608,7 +608,7 @@ pub(super) fn sw_kit_cymbals(r: &mut Rng) -> Vec<DrumPatch> {
     for d in k[1..3].iter_mut().filter(|d| d.samp != 0) {
         d.gain = 0.6 * 10f32.powf(-16.0 / 20.0);
     }
-    k
+    named(k, &[IS_CRASH, IS_SWELL, IS_SWELL, IS_GONG])
 }
 
 // the palettes (each a role's alternates, the mixes' borrowings)
@@ -1749,7 +1749,10 @@ impl Song {
         if i == 0 && sec.kind != BREAK {
             b.hit(0.0, 0.0, CH_CYM, CY_CLASH, 0.6 + 0.3 * e);
         }
-        if i + 1 == sec.bars && full && s.ch[CH_CYM].drums.get(CY_SWELL2 as usize).is_some_and(|d| d.samp != 0) {
+        if i + 1 == sec.bars
+            && full
+            && s.ch[CH_CYM].drums.get(CY_SWELL2 as usize).is_some_and(|d| d.is == IS_SWELL && d.samp != 0)
+        {
             let st = (bs as f32 - 2.0 / b.secs(1.0)).max(0.0);
             b.hit(st, 0.0, CH_CYM, CY_SWELL2, 0.7);
         }

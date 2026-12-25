@@ -280,15 +280,15 @@ fn side_stick(r: &mut Rng) -> DrumPatch {
 
 /// A snare and hand claps (kind 1); a snare and its side stick; brushes and a side stick.
 fn kit_snare_clap(r: &mut Rng) -> Vec<DrumPatch> {
-    vec![ska_kit_snare(r)[0], kit_hand_clap(r)[0]]
+    named(vec![ska_kit_snare(r)[0], kit_hand_clap(r)[0]], &[0, IS_CLAP])
 }
 
 fn kit_snare_rim(r: &mut Rng) -> Vec<DrumPatch> {
-    vec![ska_kit_snare(r)[0], side_stick(r)]
+    named(vec![ska_kit_snare(r)[0], side_stick(r)], &[0, IS_STICK])
 }
 
 fn kit_bossa_snare(r: &mut Rng) -> Vec<DrumPatch> {
-    vec![kit_brush(r)[0], side_stick(r)]
+    named(vec![kit_brush(r)[0], side_stick(r)], &[0, IS_STICK])
 }
 
 /// The 808's kick, clap and hats; the 909's.
@@ -318,15 +318,18 @@ fn kit_tabla(r: &mut Rng) -> Vec<DrumPatch> {
     let tin = tone(r.range(380.0, 440.0), 0.2, 0.45);
     let te = DrumPatch { tone: 0.3, noise: 0.6, ndec: 0.04, ..tone(700.0, 0.05, 0.4) };
     let cym = DrumPatch { tone: 0.6, f0: 2600.0, f1: 2600.0, tdec: 1.2, metal: 0.3, mf: 3.1, gain: 0.3, ..DRUM };
-    rec_kit_db(
-        vec![na, ge, tin, te, cym],
-        &[
-            cc0_or("bongo", "high", -2.0, samples::drum("Standard", 60)),
-            frame_drum(0, 4.0),
-            cc0_or("conga", "muted", 0.0, samples::drum("Standard", 62)),
-            cc0_or("bongo", "high_muted", -2.0, samples::drum("Standard", 60)),
-            finger_cymbals(-4.0),
-        ],
+    named(
+        rec_kit_db(
+            vec![na, ge, tin, te, cym],
+            &[
+                cc0_or("bongo", "high", -2.0, samples::drum("Standard", 60)),
+                frame_drum(0, 4.0),
+                cc0_or("conga", "muted", 0.0, samples::drum("Standard", 62)),
+                cc0_or("bongo", "high_muted", -2.0, samples::drum("Standard", 60)),
+                finger_cymbals(-4.0),
+            ],
+        ),
+        &[0, 0, 0, 0, IS_DING],
     )
 }
 
