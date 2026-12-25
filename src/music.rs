@@ -657,6 +657,8 @@ struct Voice {
     kc: f32,
     klp: f32,
     kfb: f32,
+    /// a slide on it: its length following the note's
+    retune: bool,
     /// a sounding voice restarted on another source (a string re-plucked, a
     /// stolen voice of another kind): its output carried over the jump, the
     /// last sample, an offset decaying from it, whether one is due
@@ -700,6 +702,7 @@ const VOICE: Voice = Voice {
     kc: 0.5,
     klp: 0.0,
     kfb: 0.0,
+    retune: false,
     last: [0.0; 2],
     off: [0.0; 2],
     fix: false,
@@ -731,6 +734,7 @@ impl Voice {
             self.hold = len;
             self.vel = vel;
             self.accent = accent;
+            self.retune = true;
             return;
         }
         let fresh = !self.on;
@@ -787,10 +791,9 @@ impl Voice {
             // the string: a delay a period long (less its loop filter's lag),
             // losing -60 dB over `ks` seconds, plucked with a burst of noise
             // as bright as its tone (added to what still rings: no click)
-            let f = mtof(note);
             self.kc = 0.25 + 0.7 * p.ks_tone;
-            self.klen = (SR / f - (1.0 - self.kc) / self.kc).clamp(2.0, (KS_LEN - 2) as f32);
-            self.kfb = (-6.9 / (f * p.ks.max(0.01))).exp();
+            self.retune = false;
+            (self.klen, self.kfb) = self.string(note);
             let n = self.klen.ceil() as usize;
             let ce = 0.15 + 0.8 * p.ks_tone;
             let amp = 1.4 / ce.sqrt();
@@ -824,6 +827,13 @@ impl Voice {
         self.fme2 = self.fme;
         self.fmc = t60(p.fm_dec);
         self.fmc2 = t60(p.fm2_dec);
+    }
+
+    /// The plucked string's delay and its loss each time round, at `note`.
+    fn string(&self, note: f32) -> (f32, f32) {
+        let f = mtof(note);
+        let len = (SR / f - (1.0 - self.kc) / self.kc).clamp(2.0, (KS_LEN - 2) as f32);
+        (len, (-6.9 / (f * self.p.ks.max(0.01))).exp())
     }
 
     /// One sample out, carried over a restart's jump when one is due.
@@ -932,7 +942,16 @@ impl Voice {
                 self.amp.level = 0.0;
             }
         } else if p.ks > 0.0 {
+            // slid to another note, the string is stopped there: its length
+            // follows the glide, drawn straight across the block (no click)
+            let mut dk = 0.0;
+            if self.retune {
+                let (len, fb) = self.string(self.note);
+                (dk, self.kfb) = ((len - self.klen) / nf, fb);
+                self.retune = self.note != self.target;
+            }
             for o in buf.iter_mut() {
+                self.klen += dk;
                 let rp = self.ki as f32 + KS_LEN as f32 - self.klen;
                 let i0 = rp as usize;
                 let fr = rp - i0 as f32;
@@ -1084,6 +1103,8 @@ struct DrumPatch {
     /// synthesiser's): played once through in place of the tone and the
     /// noise (the gate and the loops ignored), then `drive` and `gain`
     samp: u16,
+    /// what it is, where that is not what its place in the kit says (`hit_is`)
+    is: u8,
 }
 
 const DRUM: DrumPatch = DrumPatch {
@@ -1107,6 +1128,7 @@ const DRUM: DrumPatch = DrumPatch {
     drive: 0.0,
     gain: 1.0,
     samp: 0,
+    is: 0,
 };
 
 /// The 808's cymbal oscillators, Hz.
@@ -1746,6 +1768,9 @@ struct Fx {
     hz: [f32; 2],
     n: Noise,
     n2: Noise,
+    /// the hiss's own where there is no crackle (the others' streams go on
+    /// as they were)
+    n3: Noise,
 }
 
 impl Fx {
@@ -1773,6 +1798,7 @@ impl Fx {
             hz: [0.0; 2],
             n: Noise(0x1234_5679),
             n2: Noise(0x0BAD_F00D),
+            n3: Noise(0x5EED_4155),
         }
     }
 
@@ -1850,6 +1876,14 @@ impl Fx {
                 o[0] += c * (1.0 - self.pan) + self.hz[0] * self.hiss;
                 o[1] += c * (1.0 + self.pan) + self.hz[1] * self.hiss;
             }
+        } else if self.hiss > 0.0 {
+            any = true;
+            for o in buf.iter_mut() {
+                for (z, o) in self.hz.iter_mut().zip(o) {
+                    *z += (self.n3.next() - *z) * 0.3;
+                    *o += *z * self.hiss;
+                }
+            }
         }
         any
     }
@@ -1882,6 +1916,68 @@ const TOM_LO: u8 = 1;
 const TOM_MID: u8 = 2;
 const TOM_HI: u8 = 3;
 const SHAKER: u8 = 4;
+
+/// What a drum's hit is (`DrumPatch::is`; 0: what its place says).
+const IS_CRASH: u8 = 1;
+const IS_RIDE: u8 = 2;
+const IS_SWELL: u8 = 3;
+const IS_GONG: u8 = 4;
+const IS_VIBRASLAP: u8 = 5;
+const IS_BACKBEAT: u8 = 6;
+const IS_SOFT: u8 = 7;
+const IS_STICK: u8 = 8;
+const IS_CLAP: u8 = 9;
+/// (and the toms after it, as `RIM`, `TOM_LO`, `TOM_MID`, `TOM_HI`)
+const IS_RIM: u8 = 10;
+const IS_SHAKER: u8 = 14;
+const IS_DING: u8 = 15;
+const IS_WOODBLOCK: u8 = 16;
+const IS_ANVIL: u8 = 17;
+const IS_WHIP: u8 = 18;
+const IS_CASTANETS: u8 = 19;
+const IS_BELL_TREE: u8 = 20;
+const IS_KETUK: u8 = 21;
+const IS_KEMPYANG: u8 = 22;
+
+/// A kit whose hits are not what their places say, each named (0: it is).
+fn named(mut v: Vec<DrumPatch>, is: &[u8]) -> Vec<DrumPatch> {
+    for (d, &is) in v.iter_mut().zip(is) {
+        d.is = is;
+    }
+    v
+}
+
+/// What the hit in place `k` of `kit` is on drum channel `ch`: its name, or
+/// its place's: a crash and a ride; a backbeat and its soft strokes; a rim,
+/// three toms and a shaker.
+fn hit_is(ch: usize, kit: &[DrumPatch], k: usize) -> u8 {
+    match (kit[k].is, ch) {
+        (0, CH_CYM) => [IS_CRASH, IS_RIDE][k.min(1)],
+        (0, CH_SNARE) => [IS_BACKBEAT, IS_SOFT][k.min(1)],
+        (0, _) => IS_RIM + k.min(SHAKER as usize) as u8,
+        (is, _) => is,
+    }
+}
+
+/// The kit `alt` as a drummer whose own is `own` can play it: each hit in the
+/// place where the drummer's lines look for it, and the drummer's own where
+/// `alt` has none (a ride's line played on a kit whose second cymbal is a gong
+/// was a gong on every eighth). A crash may stand for a gong, one stroke where
+/// a phrase turns (the drummer's gong in every section would push the band 0.8
+/// dB down in the leveller). The kick has one meaning, and whatever keeps
+/// time in the hats' place (a shaker, a triangle) is meant to.
+fn fitted(ch: usize, own: &[DrumPatch], alt: Vec<DrumPatch>) -> Vec<DrumPatch> {
+    if !matches!(ch, CH_SNARE | CH_PERC | CH_CYM) {
+        return alt;
+    }
+    let place = |k: usize| {
+        let is = hit_is(ch, own, k);
+        let find = |is: u8| (0..alt.len()).find(|&j| hit_is(ch, &alt, j) == is);
+        let here = k < alt.len() && hit_is(ch, &alt, k) == is;
+        Some(k).filter(|_| here).or_else(|| find(is)).or_else(|| if is == IS_GONG { find(IS_CRASH) } else { None })
+    };
+    (0..own.len()).map(|k| place(k).map_or(own[k], |j| DrumPatch { is: hit_is(ch, own, k), ..alt[j] })).collect()
+}
 
 /// What the composer asks of the synthesiser.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -6929,7 +7025,7 @@ impl Song {
                 (Some(a), None) | (None, Some(a)) => a,
                 (None, None) => continue,
             };
-            self.band.kit(r, s, c, pal);
+            self.band.kit_fitted(r, s, c, pal);
         }
     }
 
@@ -9099,15 +9195,18 @@ fn kit_bones_synth(r: &mut Rng) -> Vec<DrumPatch> {
 /// The bones (castanets' recording), the frame drum's strokes, finger
 /// cymbals, a shaker.
 fn kit_bones(r: &mut Rng) -> Vec<DrumPatch> {
-    rec_kit_db(
-        kit_bones_synth(r),
-        &[
-            (samples::gm("Castanets"), -7.9),
-            frame_drum(1, 4.9),
-            frame_drum(2, 3.5),
-            finger_cymbals(7.1),
-            shaker_rec(0, -10.2),
-        ],
+    named(
+        rec_kit_db(
+            kit_bones_synth(r),
+            &[
+                (samples::gm("Castanets"), -7.9),
+                frame_drum(1, 4.9),
+                frame_drum(2, 3.5),
+                finger_cymbals(7.1),
+                shaker_rec(0, -10.2),
+            ],
+        ),
+        &[0, 0, 0, IS_DING],
     )
 }
 
@@ -11159,6 +11258,14 @@ impl Band {
         let [a, b] = if r.bit_chance() { [orig, alt] } else { [alt, orig] };
         self.kits.push((ch, [a, b]));
     }
+
+    /// `kit`, for a mix's drummer: the other kit's hits where its lines look for them.
+    fn kit_fitted(&mut self, r: &mut Rng, s: &Synth, ch: usize, kits: &[(&str, MakeKit)]) {
+        let orig = s.ch[ch].drums.clone();
+        let alt = fitted(ch, &orig, (r.pick(kits).1)(r));
+        let [a, b] = if r.bit_chance() { [orig, alt] } else { [alt, orig] };
+        self.kits.push((ch, [a, b]));
+    }
 }
 
 // -- pads
@@ -12871,7 +12978,7 @@ fn kit_shaker_synth(r: &mut Rng) -> Vec<DrumPatch> {
 }
 
 fn kit_shaker(r: &mut Rng) -> Vec<DrumPatch> {
-    rec_kit_db(kit_shaker_synth(r), &[shaker_rec(0, -9.2), shaker_rec(1, -9.2)])
+    named(rec_kit_db(kit_shaker_synth(r), &[shaker_rec(0, -9.2), shaker_rec(1, -9.2)]), &[IS_SHAKER, IS_SHAKER])
 }
 fn kit_tambourine_synth(r: &mut Rng) -> Vec<DrumPatch> {
     let c = DrumPatch {
@@ -12990,7 +13097,10 @@ fn kit_perc_metal(r: &mut Rng) -> Vec<DrumPatch> {
     // (spectral centroid) and decay (45, 48, 50), and a woodblock; +1.1 dB
     // (techno +1.7, synthwave +0.5)
     let keys = [56, 45, 48, 50, 76].map(|k| samples::drum("TR-808", k));
-    kit_trim(rec_kit(vec![cow, tom(base), tom(base * 1.4), tom(base * 1.9), wood], &keys), 1.1)
+    named(
+        kit_trim(rec_kit(vec![cow, tom(base), tom(base * 1.4), tom(base * 1.9), wood], &keys), 1.1),
+        &[0, 0, 0, 0, IS_WOODBLOCK],
+    )
 }
 fn kit_spoons_synth(r: &mut Rng) -> Vec<DrumPatch> {
     // spoons (two clicks), a frame drum's rim, finger cymbals
@@ -13024,15 +13134,18 @@ fn kit_spoons_synth(r: &mut Rng) -> Vec<DrumPatch> {
 /// The spoons (castanets' recording), the frame drum's strokes, finger
 /// cymbals, a shaker.
 fn kit_spoons(r: &mut Rng) -> Vec<DrumPatch> {
-    rec_kit_db(
-        kit_spoons_synth(r),
-        &[
-            (samples::drum("Standard", 85), -2.8),
-            frame_drum(1, 4.9),
-            frame_drum(2, 3.5),
-            finger_cymbals(7.1),
-            shaker_rec(0, -10.2),
-        ],
+    named(
+        rec_kit_db(
+            kit_spoons_synth(r),
+            &[
+                (samples::drum("Standard", 85), -2.8),
+                frame_drum(1, 4.9),
+                frame_drum(2, 3.5),
+                finger_cymbals(7.1),
+                shaker_rec(0, -10.2),
+            ],
+        ),
+        &[0, 0, 0, IS_DING],
     )
 }
 
@@ -17562,6 +17675,126 @@ mod sample_tests {
         c.drums = hats;
         c.hit(true, HAT_O, 0.8, 1, None);
         assert!(c.dv.iter().all(|d| d.sm.n == 0));
+    }
+
+    /// A slide on a plucked string takes it to the new note (the synthesiser's
+    /// stayed at the old), its ringing neither struck again nor cut.
+    #[test]
+    fn a_slide_retunes_a_plucked_string() {
+        let mut r = Rng::new(3);
+        let p = Patch { samp: 0, glide: 0.03, ..banjo(&mut r) };
+        assert!(p.ks > 0.0);
+        let mut v = VOICE;
+        v.start(&p, 57.0, 0.8, (2.0 * SR) as i64, false, 1, None, 0);
+        let mut render = |v: &mut Voice, secs: f32| {
+            let mut out = vec![[0.0f32; 2]; (secs * SR) as usize];
+            out.chunks_mut(BLOCK).for_each(|c| v.render(1.0, c, None));
+            out
+        };
+        let before = render(&mut v, 0.15);
+        v.start(&p, 62.0, 0.8, (2.0 * SR) as i64, true, 1, None, 0);
+        let after = render(&mut v, 0.6);
+        // how alike the sound is one period of `note` later
+        let alike = |x: &[[f32; 2]], note: f32| {
+            let lag = (SR as f64 / hz(note)).round() as usize;
+            let dot = |a: &[[f32; 2]], b: &[[f32; 2]]| a.iter().zip(b).map(|(a, b)| a[0] * b[0]).sum::<f32>();
+            let (a, b) = (&x[..x.len() - lag], &x[lag..]);
+            dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()
+        };
+        let x = &after[14400..24000];
+        assert!(alike(&before[2400..], 57.0) > 0.9);
+        assert!(alike(x, 62.0) > 0.9 && alike(x, 57.0) < 0.8, "{} {}", alike(x, 62.0), alike(x, 57.0));
+        let step = |v: &[[f32; 2]]| v.windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
+        assert!(step(&after[..4800]) <= step(&before), "a click at the slide");
+        assert!(rms(&after[..2400]) < 1.1 * rms(&before[4800..]), "struck again");
+    }
+
+    /// The sixties' hiss sounds with no crackle, and draws from no stream but
+    /// its own.
+    #[test]
+    fn hiss_without_crackle() {
+        let mut fx = Fx::new();
+        fx.hiss = 0.0015;
+        let mut out = vec![[0.0f32; 2]; 4800];
+        assert!(fx.render(&mut out));
+        assert!((1e-4..1e-3).contains(&rms(&out)), "{}", rms(&out));
+        let new = Fx::new();
+        assert_eq!((fx.n.0, fx.n2.0), (new.n.0, new.n2.0));
+    }
+
+    /// In every mix both kits have the same hits in the same places on the
+    /// snare's, the percussion's and the cymbals' channels.
+    #[test]
+    fn a_mixs_kits_mean_the_same() {
+        for id in (0..IDS).filter(|&id| canon(id) == id && parts(id).1.is_some()) {
+            for seed in 1..=3 {
+                let e = Engine::new(id, seed);
+                for (ch, [a, b]) in e.song.band.kits.iter().filter(|k| matches!(k.0, CH_SNARE | CH_PERC | CH_CYM)) {
+                    let is = |v: &[DrumPatch]| (0..v.len()).map(|k| hit_is(*ch, v, k)).collect::<Vec<_>>();
+                    // (the longer's further places are never asked for)
+                    assert_eq!(is(a), is(b), "{} seed {seed} channel {ch}", name(id));
+                }
+            }
+        }
+        // the swells, recorded: never for a ride's line, and a swell's own
+        // place never another kit's ride
+        let mut r = Rng::new(1);
+        let mut swells = starconflict::sw_kit_cymbals(&mut r);
+        swells.iter_mut().zip(1..).for_each(|(d, id)| d.samp = id);
+        let band: Vec<DrumPatch> = [21, 22].map(|samp| DrumPatch { samp, ..DRUM }).to_vec();
+        let samps = |v: Vec<DrumPatch>| v.iter().map(|d| d.samp).collect::<Vec<_>>();
+        assert_eq!(samps(fitted(CH_CYM, &band, swells.clone())), [1, 22]);
+        // (a crash stands for the gong)
+        assert_eq!(samps(fitted(CH_CYM, &swells, band)), [21, 2, 3, 21]);
+    }
+
+    /// A waltz's bass strikes one note at a time, and a western choir's chord
+    /// is gone when the next one comes.
+    #[test]
+    fn one_bass_note_and_one_chord_at_a_time() {
+        for (g, ch) in [(CLASSICAL, CH_BASS), (ORCHESTRA, CH_BASS), (WESTERN, CH_DRONE)] {
+            let mut seen = 0;
+            for seed in 0..12 {
+                let mut e = Engine::new(g, seed);
+                let mut ev = Vec::new();
+                let mut open: Vec<(u64, u64, i32)> = Vec::new();
+                while e.pos < 400.0 * SR as f64 {
+                    e.pos += e.song.bar(&mut e.syn, e.pos, &mut ev);
+                    let choir = e.syn.ch[CH_DRONE].patch.a >= 0.05;
+                    for (t, x) in ev.drain(..) {
+                        if let Ev::Note { ch: c, note, len, .. } = x
+                            && c as usize == ch
+                            && (ch == CH_BASS || choir)
+                        {
+                            open.push((t, t + (len * SR) as u64, note as i32));
+                        }
+                    }
+                }
+                open.sort();
+                for w in open.windows(2).filter(|_| ch == CH_BASS) {
+                    seen += 1;
+                    assert!(
+                        w[1].0 - w[0].0 > 480,
+                        "{} seed {seed}: two strikes at {} s",
+                        GENRES[g],
+                        w[0].0 / RATE as u64
+                    );
+                }
+                for &(t, _, _) in open.iter().filter(|_| ch == CH_DRONE) {
+                    let now: Vec<i32> = open.iter().filter(|n| n.0 == t).map(|n| n.2 % 12).collect();
+                    for old in open.iter().filter(|n| n.0 < t && n.1 > t) {
+                        seen += 1;
+                        assert!(
+                            now.contains(&(old.2 % 12)),
+                            "seed {seed}: {} held under {now:?} at {} s",
+                            old.2,
+                            t / RATE as u64
+                        );
+                    }
+                }
+            }
+            assert!(seen > 0 || g == WESTERN, "{}: nothing checked", GENRES[g]);
+        }
     }
 
     /// Where `samples::CAL` and `CAL_DRUM` come from: the synthesiser's plain

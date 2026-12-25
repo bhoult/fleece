@@ -280,20 +280,29 @@ fn side_stick(r: &mut Rng) -> DrumPatch {
 
 /// A snare and hand claps (kind 1); a snare and its side stick; brushes and a side stick.
 fn kit_snare_clap(r: &mut Rng) -> Vec<DrumPatch> {
-    vec![ska_kit_snare(r)[0], kit_hand_clap(r)[0]]
+    named(vec![ska_kit_snare(r)[0], kit_hand_clap(r)[0]], &[0, IS_CLAP])
 }
 
 fn kit_snare_rim(r: &mut Rng) -> Vec<DrumPatch> {
-    vec![ska_kit_snare(r)[0], side_stick(r)]
+    named(vec![ska_kit_snare(r)[0], side_stick(r)], &[0, IS_STICK])
 }
 
 fn kit_bossa_snare(r: &mut Rng) -> Vec<DrumPatch> {
-    vec![kit_brush(r)[0], side_stick(r)]
+    named(vec![kit_brush(r)[0], side_stick(r)], &[0, IS_STICK])
 }
 
-/// The 808's kick, clap and hats; the 909's.
+/// The 808's clap and a side stick.
 fn kit_clap_rim(r: &mut Rng) -> Vec<DrumPatch> {
-    vec![kit_clap_808(r)[0], side_stick(r)]
+    named(vec![kit_clap_808(r)[0], side_stick(r)], &[0, IS_STICK])
+}
+
+/// The 808's clap in both places: a dance style's claps on the backbeat
+/// (kind 1), and its builds' and fills' rolls (kind 0).
+fn kit_claps(r: &mut Rng) -> Vec<DrumPatch> {
+    let clap = kit_clap_808(r)[0];
+    // (a side stick's draws, as `kit_clap_rim`: what is drawn after stays)
+    let _ = side_stick(r);
+    named(vec![clap; 2], &[0, IS_CLAP])
 }
 
 /// A tabla's strokes (the hand drums' recordings near them): na (the small
@@ -318,15 +327,18 @@ fn kit_tabla(r: &mut Rng) -> Vec<DrumPatch> {
     let tin = tone(r.range(380.0, 440.0), 0.2, 0.45);
     let te = DrumPatch { tone: 0.3, noise: 0.6, ndec: 0.04, ..tone(700.0, 0.05, 0.4) };
     let cym = DrumPatch { tone: 0.6, f0: 2600.0, f1: 2600.0, tdec: 1.2, metal: 0.3, mf: 3.1, gain: 0.3, ..DRUM };
-    rec_kit_db(
-        vec![na, ge, tin, te, cym],
-        &[
-            cc0_or("bongo", "high", -2.0, samples::drum("Standard", 60)),
-            frame_drum(0, 4.0),
-            cc0_or("conga", "muted", 0.0, samples::drum("Standard", 62)),
-            cc0_or("bongo", "high_muted", -2.0, samples::drum("Standard", 60)),
-            finger_cymbals(-4.0),
-        ],
+    named(
+        rec_kit_db(
+            vec![na, ge, tin, te, cym],
+            &[
+                cc0_or("bongo", "high", -2.0, samples::drum("Standard", 60)),
+                frame_drum(0, 4.0),
+                cc0_or("conga", "muted", 0.0, samples::drum("Standard", 62)),
+                cc0_or("bongo", "high_muted", -2.0, samples::drum("Standard", 60)),
+                finger_cymbals(-4.0),
+            ],
+        ),
+        &[0, 0, 0, 0, IS_DING],
     )
 }
 
@@ -1787,7 +1799,7 @@ const NO_ELECTRO: Style = Style {
 
 const TE_KITS: &[KitRow] = &[
     (CH_KICK, kit_kick_909, 0.9, 0.0, 0.0),
-    (CH_SNARE, kit_clap_rim, 0.6, 0.0, 0.15),
+    (CH_SNARE, kit_claps, 0.6, 0.0, 0.15),
     (CH_HAT, kit_hats_909, 0.55, 0.2, 0.05),
     (CH_PERC, kit_shaker, 0.4, -0.25, 0.05),
     (CH_CYM, kit_cymbals, 0.22, -0.2, 0.15),
@@ -2920,6 +2932,7 @@ const CO_TECH: Style = Style {
     },
     balance: &[
         (CH_KICK, -8.0),
+        (CH_SNARE, 6.0),
         (CH_HAT, 0.7),
         (CH_BASS, 11.7),
         (CH_PAD, 10.8),

@@ -1091,15 +1091,21 @@ impl Song {
                     prev = p;
                 }
             }
+            BS_TWO if beats == 3 => {
+                // a waltz's: the root, or on another bar's one now and then the
+                // fifth. Both are drawn, and the bass has one string for them:
+                // only the later is struck.
+                let late = r.range(0.0, h * 0.5);
+                let other = (i % 2 == 1 && r.chance(0.5)).then(|| r.range(0.0, h * 0.5));
+                match other.filter(|&l| l >= late) {
+                    Some(l) => b.note(0.0, l, CH_BASS, fifth(rt[0]), 0.6, beat as f32 * 0.9, false),
+                    None => b.note(0.0, late, CH_BASS, rt[0], 0.85, half.min(beat * 2) as f32 * 0.9, false),
+                }
+            }
             BS_TWO => {
                 note(b, r, 0.0, rt[0], 0.85, half.min(beat * 2) as f32 * 0.9, false);
-                if beats != 3 {
-                    let p = if c[1] != c[0] { rt[1] } else { fifth(rt[0]) };
-                    note(b, r, half as f32, p, 0.75, half.min(beat * 2) as f32 * 0.9, false);
-                } else if i % 2 == 1 && r.chance(0.5) {
-                    // a waltz's: the fifth on another bar's one now and then
-                    note(b, r, 0.0, fifth(rt[0]), 0.6, beat as f32 * 0.9, false);
-                }
+                let p = if c[1] != c[0] { rt[1] } else { fifth(rt[0]) };
+                note(b, r, half as f32, p, 0.75, half.min(beat * 2) as f32 * 0.9, false);
             }
             BS_MOTOWN | BS_FUNK | BS_LOG if bs == 16 => {
                 // (step, length, which: 0 root, 1 octave, 2 fifth, 3 into the next, 4 third, 5 sixth, 6 seventh; velocity)

@@ -325,14 +325,17 @@ fn wn_kit_perc_synth(r: &mut Rng) -> Vec<DrumPatch> {
 
 fn wn_kit_perc(r: &mut Rng) -> Vec<DrumPatch> {
     let v = wn_kit_perc_synth(r);
-    rec_kit(
-        v,
-        &[
-            samples::multi("anvil", "hit"),
-            samples::multi("whip", "crack"),
-            samples::gm("Castanets"),
-            samples::multi("bell_tree", "stroke"),
-        ],
+    named(
+        rec_kit(
+            v,
+            &[
+                samples::multi("anvil", "hit"),
+                samples::multi("whip", "crack"),
+                samples::gm("Castanets"),
+                samples::multi("bell_tree", "stroke"),
+            ],
+        ),
+        &[IS_ANVIL, IS_WHIP, IS_CASTANETS, IS_BELL_TREE],
     )
 }
 
@@ -344,7 +347,10 @@ fn wn_kit_cym_synth(r: &mut Rng) -> Vec<DrumPatch> {
 }
 
 fn wn_kit_cym(r: &mut Rng) -> Vec<DrumPatch> {
-    rec_kit(wn_kit_cym_synth(r), &[samples::multi("vibraslap", "rattle"), samples::multi("gong", "ring")])
+    named(
+        rec_kit(wn_kit_cym_synth(r), &[samples::multi("vibraslap", "rattle"), samples::multi("gong", "ring")]),
+        &[IS_VIBRASLAP, IS_GONG],
+    )
 }
 
 fn wn_kit_snare(r: &mut Rng) -> Vec<DrumPatch> {
@@ -934,8 +940,10 @@ impl Song {
         }
         if self.sec_bar % 2 == 0 || c[0] != self.chord(self.sec_bar * 2 - 1) {
             let v = self.voicing(c[0], lo, lo + 16, &self.keys_v, false);
+            // over the next bar too when its chord is this one's
+            let bars = if last || self.chord(self.sec_bar * 2 + 2) != c[0] { 1.0 } else { 2.0 };
             for &q in &v {
-                b.note(0.0, 0.0, CH_DRONE, q, 0.4 + 0.3 * e, 2.0 * bs as f32 - 1.0, false);
+                b.note(0.0, 0.0, CH_DRONE, q, 0.4 + 0.3 * e, bars * bs as f32 - 1.0, false);
             }
             self.keys_v = v;
         }

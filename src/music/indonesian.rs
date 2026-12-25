@@ -1626,7 +1626,13 @@ fn kit_ketuk_synth(r: &mut Rng) -> Vec<DrumPatch> {
 
 /// The ketuk and kempyang: the agogo bells' low and high bells.
 fn kit_ketuk(r: &mut Rng) -> Vec<DrumPatch> {
-    rec_kit_db(kit_ketuk_synth(r), &[(samples::multi("agogo", "low"), 3.6), (samples::multi("agogo", "high"), 3.6)])
+    named(
+        rec_kit_db(
+            kit_ketuk_synth(r),
+            &[(samples::multi("agogo", "low"), 3.6), (samples::multi("agogo", "high"), 3.6)],
+        ),
+        &[IS_KETUK, IS_KEMPYANG],
+    )
 }
 
 /// The gong and the kebyar's clashed cymbals, as drums: [gong, clash].
@@ -1656,7 +1662,7 @@ fn kit_gong_synth(r: &mut Rng) -> Vec<DrumPatch> {
 /// one pitch, and the gong's is a kempul's, not a gong ageng's); the clash
 /// cymbal's recording.
 fn kit_gong(r: &mut Rng) -> Vec<DrumPatch> {
-    rec_kit_db(kit_gong_synth(r), &[(None, 0.0), (samples::multi("cymbal", "clash"), 5.2)])
+    named(rec_kit_db(kit_gong_synth(r), &[(None, 0.0), (samples::multi("cymbal", "clash"), 5.2)]), &[IS_GONG, IS_CRASH])
 }
 
 // The recordings' trims (dB), against the synthesiser's patch each
