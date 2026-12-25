@@ -794,6 +794,8 @@ pub struct Sampler {
     z: [u32; MAXZ],
     pos: [f64; MAXZ],
     live: [bool; MAXZ],
+    /// inside its loop's crossfade when last played with the gate open
+    xing: [bool; MAXZ],
     env: f32,
     hold: u32,
     dec: f32,
@@ -834,6 +836,7 @@ pub const SAMPLER: Sampler = Sampler {
     z: [0; MAXZ],
     pos: [0.0; MAXZ],
     live: [false; MAXZ],
+    xing: [false; MAXZ],
     env: 1.0,
     hold: 0,
     dec: 1.0,
@@ -880,6 +883,7 @@ impl Sampler {
             self.z[k] = z;
             self.pos[k] = 0.0;
             self.live[k] = true;
+            self.xing[k] = false;
         }
         let Some(z0) = b.zones.get(zs[0] as usize) else {
             return false;
@@ -943,12 +947,16 @@ impl Sampler {
                 continue;
             }
             let step = ((((pitch - z.root) * z.scale + z.tune) / 12.0).exp2() * z.rate).clamp(1e-3, 64.0) as f64;
-            let looping = self.loops && (z.mode == 1 || (z.mode == 3 && gate));
+            // (released inside its loop's crossfade, a zone finishes it, and
+            // plays on from the loop's start: back to the plain recording at
+            // once was a click)
+            let held = self.loops && (z.mode == 1 || (z.mode == 3 && gate));
+            let mut looping = held || self.xing[k];
             let (ls, le) = (z.ls as f64, z.le as f64);
             let end = (z.len - 1) as f64;
             let fade = 1.0 / (END_FADE * step);
             let (gl, gr) = (z.gl * self.g, z.gr * self.g);
-            let xf = if looping { z.xf as f64 } else { 0.0 };
+            let mut xf = if looping { z.xf as f64 } else { 0.0 };
             let xs = le - xf;
             let mut pos = self.pos[k];
             let n = out.len();
@@ -992,6 +1000,10 @@ impl Sampler {
                 if looping {
                     if pos >= le {
                         pos = ls + (pos - le) % (le - ls);
+                        if !held {
+                            (looping, xf) = (false, 0.0);
+                            self.xing[k] = false;
+                        }
                     }
                 } else if pos >= end {
                     self.live[k] = false;
@@ -1024,6 +1036,9 @@ impl Sampler {
                 at += 1;
             }
             self.pos[k] = pos;
+            if held {
+                self.xing[k] = xf > 0.0 && pos >= xs;
+            }
             any |= self.live[k];
         }
         let life = &mut self.life;
@@ -2427,6 +2442,41 @@ mod tests {
             blocks += 1;
         }
         assert!(blocks * 32 < 6 * 48000);
+    }
+
+    /// A held note released anywhere in its loop's crossfade steps no further
+    /// from one sample to the next than it does while held.
+    #[test]
+    fn a_release_inside_the_loops_crossfade_does_not_click() {
+        let d = held("release");
+        let b = load(&d).expect("load");
+        let _ = std::fs::remove_dir_all(&d);
+        let id = b.multi("held", "sus").unwrap();
+        let step = |v: &[[f32; 2]]| v.windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
+        let (mut most, mut cut, mut held_) = (0.0f32, 0.0f32, 0.0f32);
+        for at in (0..375).step_by(7) {
+            // the crossfade: 4.25 to 4.5 s
+            let mut s = SAMPLER;
+            assert!(s.start(&b, id, 69.0, 0.9, 12 * 48000, 0));
+            let mut v = vec![[0.0f32; 2]; 32 * (6375 + at)];
+            for c in v.chunks_mut(32) {
+                s.fill(&b, 69.0, true, c);
+            }
+            held_ = held_.max(step(&v[4 * 48000..]));
+            let last = v[v.len() - 1];
+            // as it was: straight to the plain recording
+            let mut old = s;
+            old.xing = [false; MAXZ];
+            for (s, most) in [(&mut s, &mut most), (&mut old, &mut cut)] {
+                let mut v = vec![last; 1 + 32 * 500];
+                for c in v[1..].chunks_mut(32) {
+                    s.fill(&b, 69.0, false, c);
+                }
+                *most = most.max(step(&v));
+            }
+        }
+        eprintln!("largest step held {held_:.4}, released {most:.4}, released as it was {cut:.4}");
+        assert!(most <= held_ * 1.01 && cut > held_ * 3.0, "held {held_}, released {most}, as it was {cut}");
     }
 
     #[test]
