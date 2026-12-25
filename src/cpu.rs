@@ -206,11 +206,15 @@ impl Walk {
 /// touched, then whether anything in it carried (a u32 each); then per bucket
 /// the carries, laid out as the sums. The GPU copies all but the carries,
 /// which it reads only in tiles that have some.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Hist {
     pub ptr: *mut u32,
     pub w: u32,
     pub h: u32,
+    /// held as long as anyone may write through `ptr`: a job has it, and a
+    /// worker keeps its job till it is out of the batch. The memory's owner
+    /// frees it only once it alone is left holding this
+    pub _hold: Arc<()>,
 }
 
 impl Hist {
@@ -439,7 +443,7 @@ unsafe fn add_point(sums: *const AtomicU64, carries: *const AtomicU64, col: u32)
 
 /// `n` steps of the walkers in `wk` with table `t`, plotting into `h`.
 #[inline(never)]
-fn run<const P: u8>(t: &Table, wk: &mut [Walk; GROUPS], rng: &mut Rng8, h: Hist, n: usize) {
+fn run<const P: u8>(t: &Table, wk: &mut [Walk; GROUPS], rng: &mut Rng8, h: &Hist, n: usize) {
     let buckets = h.w as usize * h.h as usize;
     let tiles = h.w.div_ceil(16) as usize * h.h.div_ceil(16) as usize;
     let hist = h.ptr as *const AtomicU64;
@@ -514,13 +518,18 @@ pub struct Job {
 
 struct Shared {
     job: RwLock<Option<Arc<Job>>>,
-    /// per worker: the epoch it is working on
+    /// per worker: the epoch of the job it holds (u64::MAX: none). Written
+    /// while `job` is locked, so once a new job is in, no worker can hold an
+    /// older one that this does not tell of
     seen: Vec<AtomicU64>,
     /// per worker: (epoch, iterations) of the last epoch it finished
     done: Vec<(AtomicU64, AtomicU64)>,
     quit: AtomicBool,
     idle: Mutex<bool>,
     wake: Condvar,
+    /// microseconds each worker dawdles with its job in hand, before the batch
+    #[cfg(test)]
+    dawdle: AtomicU64,
 }
 
 pub struct Pool {
@@ -543,6 +552,8 @@ impl Pool {
             quit: AtomicBool::new(false),
             idle: Mutex::new(true),
             wake: Condvar::new(),
+            #[cfg(test)]
+            dawdle: AtomicU64::new(0),
         });
         let threads = (0..workers)
             .map(|id| {
@@ -589,14 +600,25 @@ impl Pool {
 }
 
 impl Pool {
-    /// Stops every worker and waits (up to 2 s) until none is mid-batch:
-    /// after this no worker touches any histogram (they may be freed).
-    pub fn drain(&self) {
+    /// Stops every worker and waits (up to `most`) until none is mid-batch;
+    /// false if one still is (on a busy machine it can be off the CPU for
+    /// seconds, and it will finish its batch when it is back).
+    pub fn drain(&self, most: std::time::Duration) -> bool {
         self.publish(None);
         let t0 = std::time::Instant::now();
-        while !self.shared.seen.iter().all(|s| s.load(Acquire) == u64::MAX) && t0.elapsed().as_secs() < 2 {
+        while !self.passed(u64::MAX) {
+            if t0.elapsed() >= most {
+                return false;
+            }
             std::thread::sleep(std::time::Duration::from_micros(200));
         }
+        true
+    }
+
+    /// Makes every worker wait this long before each batch.
+    #[cfg(test)]
+    pub fn dawdle(&self, us: u64) {
+        self.shared.dawdle.store(us, Relaxed);
     }
 }
 
@@ -621,31 +643,33 @@ fn worker(id: usize, sh: Arc<Shared>) {
     let mut count = 0u64;
     let mut batch = id;
     while !sh.quit.load(Acquire) {
-        let job = sh.job.read().unwrap().clone();
-        let Some(job) = job else {
-            // idle: report the last epoch as finished and sleep
-            if count > 0 {
+        let job = {
+            let slot = sh.job.read().unwrap();
+            let next = slot.as_ref().map_or(u64::MAX, |j| j.epoch);
+            // the epoch before is finished: its count, before `seen` says so
+            if next != epoch && count > 0 {
                 sh.done[id].1.store(count, Release);
                 sh.done[id].0.store(epoch, Release);
                 count = 0;
             }
-            sh.seen[id].store(u64::MAX, Release);
+            sh.seen[id].store(next, Release);
+            slot.clone()
+        };
+        let Some(job) = job else {
             let g = sh.idle.lock().unwrap();
             let _g = sh.wake.wait_while(g, |idle| *idle && !sh.quit.load(Acquire)).unwrap();
             continue;
         };
         if job.epoch != epoch {
-            sh.done[id].1.store(count, Release);
-            sh.done[id].0.store(epoch, Release);
-            count = 0;
             epoch = job.epoch;
             if job.reset {
                 for w in wk.iter_mut() {
                     *w = Walk::scatter(&mut rng);
                 }
             }
-            sh.seen[id].store(epoch, Release);
         }
+        #[cfg(test)]
+        std::thread::sleep(std::time::Duration::from_micros(sh.dawdle.load(Relaxed)));
         if job.tables.is_empty() {
             std::thread::yield_now();
             continue;
@@ -653,9 +677,9 @@ fn worker(id: usize, sh: Arc<Shared>) {
         let t = &job.tables[batch % job.tables.len()];
         batch = batch.wrapping_add(1);
         match t.path {
-            D3 => run::<D3>(t, &mut wk, &mut rng, job.hist, BATCH),
-            PLUGINS => run::<PLUGINS>(t, &mut wk, &mut rng, job.hist, BATCH),
-            _ => run::<FLAM3>(t, &mut wk, &mut rng, job.hist, BATCH),
+            D3 => run::<D3>(t, &mut wk, &mut rng, &job.hist, BATCH),
+            PLUGINS => run::<PLUGINS>(t, &mut wk, &mut rng, &job.hist, BATCH),
+            _ => run::<FLAM3>(t, &mut wk, &mut rng, &job.hist, BATCH),
         }
         count += (BATCH * GROUPS * 8) as u64;
     }
@@ -722,6 +746,43 @@ fn points<const P: u8>(t: &Table, n: usize, seed: u32, out: &mut Vec<[f32; 3]>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker slow to begin its batch (as one off the CPU is) holds the
+    /// histogram it is to write to, and the pool never says it is out of it.
+    #[test]
+    fn a_late_worker_keeps_its_histogram() {
+        let (w, h) = (64u32, 64u32);
+        let words = Hist::bytes(w, h) / 8;
+        let mut g = crate::genome::Genome::random(7);
+        crate::breed::frame(&mut g, &mut crate::rng::Rng::new(7));
+        let mut s = Box::new(Sample::default());
+        g.sample(0.3, w, h, &mut s);
+        let pool = Pool::new(3);
+        pool.dawdle(3000);
+        let (mut late, mut wrote) = (0, 0);
+        for epoch in 1..120u64 {
+            let mut mem = vec![0u64; words];
+            let mut hold = Arc::new(());
+            let hist = Hist { ptr: mem.as_mut_ptr() as *mut u32, w, h, _hold: hold.clone() };
+            pool.publish(Some(Job { epoch, tables: vec![Table::new(&s)], hist, reset: false }));
+            // somewhere in the workers' waking, dawdling and writing
+            std::thread::sleep(std::time::Duration::from_micros(epoch * 97 % 5000));
+            // (no time to wait for them: the resize goes on)
+            let out = pool.drain(std::time::Duration::ZERO);
+            let free = Arc::get_mut(&mut hold).is_some();
+            assert!(free || !out, "epoch {epoch}: said to be out, one still holds it");
+            late += !free as u32;
+            // let go: nothing writes to it any more
+            while Arc::get_mut(&mut hold).is_none() {
+                std::thread::yield_now();
+            }
+            wrote += mem.iter().any(|&v| v != 0) as u32;
+            mem.fill(0);
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            assert!(unsafe { std::slice::from_raw_parts(std::hint::black_box(mem.as_ptr()), words) }.iter().all(|&v| v == 0), "epoch {epoch}");
+        }
+        assert!(late > 10 && wrote > 10, "{late} late, {wrote} written");
+    }
 
     /// What merge.comp's `exact` makes of a bucket.
     fn exact(l: u64, h: u64) -> [u32; 4] {

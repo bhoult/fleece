@@ -190,7 +190,7 @@ pub struct Credits {
 
 impl Credits {
     pub fn add(&mut self, name: &str, nick: &str, nc: bool) {
-        if !self.sheep.iter().any(|(n, ..)| n == name) {
+        if !self.sheep.iter().any(|(n, k, c)| n == name && k == nick && *c == nc) {
             self.sheep.push((name.to_string(), nick.to_string(), nc));
         }
     }
@@ -207,7 +207,8 @@ impl Credits {
             .map(|(n, nick, nc)| {
                 let lic = if *nc { "CC BY-NC 3.0 US" } else { "CC BY 3.0 US" };
                 if !n.contains("electricsheep.") {
-                    format!("{n}: bred by fleece (flam3 algorithms)")
+                    let by = if nick.is_empty() { String::new() } else { format!(", from designs by {nick}") };
+                    format!("{n}: bred by fleece (flam3 algorithms){by}")
                 } else if nick.is_empty() {
                     format!("{n}: {lic}")
                 } else {
@@ -229,7 +230,7 @@ impl Credits {
     }
 
     fn artist(&self) -> String {
-        let mut designers: Vec<&str> = self.sheep.iter().map(|(_, k, _)| k.as_str()).filter(|k| !k.is_empty()).collect();
+        let mut designers: Vec<&str> = self.sheep.iter().flat_map(|(_, k, _)| crate::breed::designers(k)).collect();
         designers.sort();
         designers.dedup();
         let base = if self.es() { "Scott Draves and the Electric Sheep" } else { "fleece (flam3 by Scott Draves)" };
@@ -278,9 +279,24 @@ impl Credits {
         ]
         .into_iter()
         .filter(|(_, v)| !v.is_empty())
+        // (no argument of a program may be longer than 128 KB)
+        .map(|(k, v)| (k, if v.len() > MAX_TAG { cut_tag(&v) } else { v }))
         .flat_map(|(k, v)| ["-metadata".to_string(), format!("{k}={v}")])
         .collect()
     }
+}
+
+/// The longest a tag may be, in bytes.
+const MAX_TAG: usize = 100_000;
+
+/// A tag too long for ffmpeg's command line, cut after a whole entry.
+fn cut_tag(v: &str) -> String {
+    let mut n = MAX_TAG;
+    while !v.is_char_boundary(n) {
+        n -= 1;
+    }
+    let n = v[..n].rfind([';', ',']).unwrap_or(n);
+    format!("{}; and more, all in the .credits.txt file", &v[..n])
 }
 
 fn extension(path: &str) -> String {
@@ -669,6 +685,29 @@ mod tests {
     fn probe(path: &str, what: &str) -> String {
         let o = Command::new("ffprobe").args(["-v", "error", "-count_frames", "-show_entries", what, "-of", "csv=p=0", path]).output().unwrap();
         String::from_utf8_lossy(&o.stdout).trim().replace('\n', " ")
+    }
+
+    #[test]
+    fn credits_name_every_designer() {
+        let mut c = Credits::default();
+        let many: Vec<String> = (0..40).map(|i| format!("designer{i}")).collect();
+        c.add("electricsheep.1 x electricsheep.2 (cross)", &many.join(", "), false);
+        c.add("electricsheep.3", "designer7", false);
+        c.add("random 1 x random 2 (cross)", "Zoe", false);
+        // another flame of the same name
+        c.add("electricsheep.3", "Yan", false);
+        let tags = c.tags().join("\n");
+        let artist = c.artist();
+        for n in many.iter().map(String::as_str).chain(["Yan", "Zoe"]) {
+            assert!(c.comment().contains(n) && tags.contains(n), "{n}");
+            assert_eq!(artist.split(", ").filter(|d| d.rsplit(' ').next() == Some(n)).count(), 1, "{n} in {artist}");
+        }
+        // more than a program's argument may hold
+        for i in 0..5000 {
+            c.add(&format!("electricsheep.244.{i:05}"), "\u{e9}\u{e9}\u{e9}", true);
+        }
+        assert!(c.tags().iter().all(|t| t.len() < 120_000));
+        assert!(c.tags().iter().any(|t| t.ends_with(".credits.txt file")));
     }
 
     fn there(name: &str) -> String {

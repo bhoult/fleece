@@ -5,8 +5,10 @@
 
 /// Xforms per flame, not counting the final one.
 pub const MAXX: usize = 16;
-/// Variations per xform (a random xform has at most four; a blend of two
-/// xforms can have up to eight).
+/// Variations per xform. A random xform has at most five; one pair of real
+/// sheep in forty blends to more than eight, and there the weakest fade out
+/// (genome::flatten). Sixteen, which would hold them all, cost the GPU 8 % on
+/// the average and 20 % on some sheep.
 pub const NV: usize = 8;
 /// Entries per xform-choice table (flam3's CHOOSE_XFORM_GRAIN is 16384).
 pub const PICKN: usize = 1024;

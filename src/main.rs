@@ -648,7 +648,7 @@ pub fn load_genebank() -> (Vec<Genome>, Vec<f32>) {
     files.sort();
     let (mut out, mut weight) = (Vec::new(), Vec::new());
     for f in files {
-        if let Ok(xml) = std::fs::read_to_string(&f) {
+        if let Ok(xml) = flam3::load(&f) {
             for (mut g, rating) in flam3::parse(&xml).0 {
                 g.curated = true;
                 // genebank sheep go by their Electric Sheep file name when the
@@ -670,13 +670,22 @@ pub fn load_genebank() -> (Vec<Genome>, Vec<f32>) {
 pub fn load_files(files: &[String]) -> Vec<Genome> {
     let mut out = Vec::new();
     for f in files {
-        match std::fs::read_to_string(f) {
+        match flam3::load(f) {
             Ok(xml) => {
-                let (gs, unknown) = flam3::parse(&xml);
+                let flam3::Read { flames: gs, unknown, capped, cut } = flam3::read(&xml);
                 let rated: Vec<i32> = gs.iter().map(|g| g.1).collect();
                 eprintln!("{f}: {} flames{}", gs.len(), if rated.iter().any(|&r| r != 0) { format!(", ratings {rated:?}") } else { String::new() });
                 if !unknown.is_empty() {
                     eprintln!("  ignored (unsupported here): {}", unknown.join(", "));
+                }
+                for c in capped {
+                    eprintln!("  past all bounds: only {c}");
+                }
+                for (name, n) in cut.iter().take(5) {
+                    eprintln!("  {name}: {n} xforms, only the first {} are drawn", sample::MAXX);
+                }
+                if cut.len() > 5 {
+                    eprintln!("  and {} more flames of over {} xforms", cut.len() - 5, sample::MAXX);
                 }
                 out.extend(gs.into_iter().map(|(g, _)| g));
             }
@@ -1251,6 +1260,74 @@ mod tests {
         }
         // the same share of the points lands on screen from either
         assert!((share[0] / share[1] - 1.0).abs() < 0.05, "CPU {}, GPU {}", share[0], share[1]);
+    }
+
+    /// A worker slow to begin its batch, and the histograms made anew under
+    /// it, again and again: the window does not wait, the worker's old
+    /// histogram stays till it is out, and is freed then.
+    #[test]
+    #[ignore = "needs a GPU: cargo test --release --bin fleece the_cpu_alone -- --ignored"]
+    fn the_cpu_alone_outlives_a_resize() {
+        let (_win, gpu) = open_gl(320, 180, true);
+        let mut r = Renderer::new(gpu, 3);
+        let mut g = Genome::random(7);
+        breed::frame(&mut g, &mut rng::Rng::new(7));
+        let mut kept = 0;
+        for i in 0..40u32 {
+            // (off the CPU for up to a second, then as quick as ever)
+            let slow = i % 4 != 3;
+            r.pool.as_ref().unwrap().dawdle(if slow { 300_000 } else { 0 });
+            let (w, h) = (320 + i % 5 * 64, 180 + i % 5 * 36);
+            let mut s = vec![Sample::default()];
+            g.sample(0.3, w, h, &mut s[0]);
+            r.quiesce();
+            let t = std::time::Instant::now();
+            r.gpu.resize(w, h, 1 + i % 2).unwrap();
+            assert!(t.elapsed().as_millis() < 250, "resize {i} took {:?}", t.elapsed());
+            kept = kept.max(r.gpu.retired());
+            let ppu = g.scale * w as f32;
+            for f in 0..3 {
+                r.step(&s, tone_of(&g), ppu * ppu, 0.5, true, f == 0);
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        }
+        assert!(kept > 0, "no worker was ever late");
+        r.pool.as_ref().unwrap().dawdle(0);
+        assert!(r.pool.as_ref().unwrap().drain(std::time::Duration::from_secs(5)));
+        r.gpu.merge(None, 1.0);
+        assert_eq!(r.gpu.retired(), 0);
+    }
+
+    /// A long frame merged in parts: no bucket's colours wrap.
+    #[test]
+    #[ignore = "needs a GPU: cargo test --release --bin fleece the_cpu_alone -- --ignored"]
+    fn the_cpu_alone_and_long_frames() {
+        let (w, h) = (320u32, 180u32);
+        let (_win, gpu) = open_gl(w, h, true);
+        let mut r = Renderer::new(gpu, 2);
+        // sixteen white dots, a quarter of the points shown: 1/64 of them each
+        let mut g = Genome::empty();
+        g.palette = vec![[1.0; 3]; 256];
+        g.xforms = (0..16)
+            .map(|k| genome::Xform { weight: 1.0, opacity: 0.25, c: [[0.0; 2], [0.0; 2], [k as f32 * 0.1 - 0.75, 0.0]], ..genome::Xform::new() })
+            .collect();
+        let mut s = vec![Sample::default()];
+        g.sample(0.0, w, h, &mut s[0]);
+        for in_parts in [false, true] {
+            r.in_parts = in_parts;
+            for f in 0..2 {
+                r.step(&s, tone_of(&g), 1.0, 160.0, false, f == 0);
+                r.gpu.finish();
+            }
+            r.finish(false);
+            let acc = r.gpu.read_acc();
+            let lit: Vec<&[f32]> = acc.chunks(4).filter(|v| v[3] > 0.0).collect();
+            assert_eq!(lit.len(), 16);
+            let whole = lit.iter().all(|v| v[..3].iter().all(|c| (c / v[3] / 255.0 - 1.0).abs() < 1e-3));
+            assert_eq!(whole, in_parts, "{lit:?}");
+            let share = lit.iter().map(|v| v[3] as f64).sum::<f64>() / r.total_iters();
+            assert!((share - 0.25).abs() < 0.01, "{share}");
+        }
     }
 
     #[test]
