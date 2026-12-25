@@ -251,7 +251,7 @@ Electric Sheep's pictures are ordinary flam3 renders: the chaos game, log-densit
 - All 99 of flam3's variations, numbered and named as in flam3, with flam3's random parameter ranges.
 - flam3's 701 palettes, hue-turned one time in eight.
 - flam3's tone curve: brightness, gamma 4 with the linear range, vibrancy, highlight power, background.
-- Density estimation: radius 9, curve 0.4, and each pixel's kernel narrowing with its hit count. It runs as a shared-memory gather on the GPU. This is classic's and the stills'; v2's sizes each kernel by the noise and the structure around it instead (see `src/shaders/spread.comp`), which keeps fine detail at a live frame's few samples.
+- Density estimation: radius 9, curve 0.4, and each pixel's kernel narrowing with its hit count. It runs as a shared-memory gather on the GPU.
 
 **Checked against the real thing**
 - flam3 3.1.1 (built from the source) rendered six of fleece's genomes. fleece's frames match them in structure, colour and brightness; flam3's are grainier at equal quality.
@@ -382,7 +382,7 @@ The headless modes use SDL's offscreen driver, so the context is made on the GPU
 | `src/var.rs` | the variation table (flam3's 99, then fleece's 3D, plugin and direct-colour ones), random parameters, precalcs |
 | `src/flam3.rs` | reading flam3 XML; the flock file |
 | `src/render.rs` | one frame on both sides: publish, merge, tone |
-| `src/gpu.rs`, `src/shaders/` | buffers, specialised shaders, the passes (iterate, merge with frame blending, spread: log density and v2's density estimation per bucket, de: flam3's, finish: flam3's spatial filter, gamma and the brightness counts, glow, present) |
+| `src/gpu.rs`, `src/shaders/` | buffers, specialised shaders, the passes (iterate, merge with frame blending, de: log density and density estimation per bucket, finish: flam3's spatial filter, gamma and the brightness counts, glow, present) |
 | `src/cpu.rs`, `src/cpuvar.rs` | the AVX2 chaos game, the worker pool, the variations in eight lanes |
 | `src/fmath.rs`, `src/simd.rs` | eight-lane math (simd.rs from FRAKTAL256's Rust port) |
 | `src/gl.rs`, `src/sdl.rs` | the OpenGL loader and the SDL2 calls |
