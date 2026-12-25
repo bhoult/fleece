@@ -16625,6 +16625,69 @@ mod tests {
         }
     }
 
+    /// FNV-1a over what the composer writes in `secs` seconds: every bar's
+    /// start and length, every event's time and contents, to the bit.
+    fn notes_hash(id: usize, seed: u64, secs: f64, natural: bool) -> u64 {
+        let mut e = Engine::new(id, seed);
+        if natural {
+            end_in(&mut e.song, id, secs);
+        }
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        let mut eat = |x: u64| {
+            for b in x.to_le_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x100_0000_01B3);
+            }
+        };
+        let mut ev = Vec::new();
+        while e.pos < secs * SR as f64 {
+            let len = e.song.bar(&mut e.syn, e.pos, &mut ev);
+            eat(e.pos.to_bits());
+            eat(len.to_bits());
+            for (t, x) in ev.drain(..) {
+                eat(t);
+                let (a, b) = match x {
+                    Ev::Hit { ch, kind, vel } => ((ch as u64) << 8 | kind as u64, vel.to_bits() as u64),
+                    Ev::Note { ch, note, vel, len, slide } => {
+                        eat((note.to_bits() as u64) << 32 | len.to_bits() as u64);
+                        (1 << 16 | (ch as u64) << 8 | slide as u64, vel.to_bits() as u64)
+                    }
+                    Ev::Riser { secs, vel } => (2 << 16, (secs.to_bits() as u64) << 32 | vel.to_bits() as u64),
+                };
+                eat(a);
+                eat(b);
+            }
+            e.pos += len;
+        }
+        h
+    }
+
+    /// A seed's music keeps its notes: ten minutes of every genre, three
+    /// seeds, and one natural ending in 75 s; six mixes.
+    #[test]
+    fn notes_unchanged() {
+        let ids: Vec<usize> = (0..NG).chain((0..6).map(|k| mix_id(k * 5, Some((k * 7 + 3) % NG)))).collect();
+        let got: Vec<u64> = ids
+            .iter()
+            .map(|&id| (1..=3).map(|s| notes_hash(id, s, 600.0, false)).fold(notes_hash(id, 4, 75.0, true), |a, h| a.rotate_left(7) ^ h))
+            .collect();
+        let want: &[u64] = &[
+            // from round three's composer (0e98cf5)
+            0x2a41c970b4fa978a, 0x3fb62f4c1a2bd859, 0x74dad5900d9481dc, 0x425ead487d565dbc,
+            0xbad917658e878f6e, 0xeef62db03156c6f2, 0x6a0542266c856c92, 0xa3960ea2fe5aa336,
+            0x496fb5eaa6e07e50, 0x5cdfa01ebbb2c677, 0x05fb6b4062b13a83, 0x0ba55c1406488c8d,
+            0x9f224ec890f30137, 0x6c35a65ebffbf509, 0x1a1fce9542a04dc7, 0x6e232161fc49545d,
+            0x4627871e8c70ec25, 0x193e6294312a3d67, 0x26a6dfc1898dfb40, 0x3f8b68b93819749c,
+            0x3cf999591c0d3d0a, 0x42534ff50e8cc346, 0x400f8ccc740edca3, 0x76137ecc162dc373,
+            0x5072d0ae18b0eb50, 0x9b53ed047f3d0f9d, 0x0fba4b39da1b140f, 0x86fcd0ef60eb8f7e,
+            0x25a17521b8389bdb, 0x49356f0bc81e6814, 0xdd7950c164a7d72e, 0x780b5faf824a62a8,
+            0x94e8a7f0477032d3, 0x2cf298df2057ff21,
+        ];
+        assert_eq!(got.len(), want.len());
+        for (k, &id) in ids.iter().enumerate() {
+            assert_eq!(got[k], want[k], "{}'s notes changed: now {:#018x}", name(id), got[k]);
+        }
+    }
+
     #[test]
     fn player_starts_and_drops_cleanly() {
         let p = Player::spawn(&["sh", "-c", "exec cat > /dev/null"], 1, 7, 1.0).expect("player");
