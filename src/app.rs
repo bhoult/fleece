@@ -69,6 +69,7 @@ struct Settings {
     supersample: u32,
     use_cpu: bool,
     fixed: Option<(u32, u32)>,
+    auto_size: bool,
     scale: f32,
     rw: u32,
     rh: u32,
@@ -76,9 +77,9 @@ struct Settings {
 
 const OPT_SETTLE: f64 = 1.5;
 /// The optimizer's steps, the least visible first: fewer samples per frame
-/// (trails hide the extra noise), no supersampling, fewer still, 1080 lines
-/// at most, the GPU alone (when waiting on the CPU costs more than its share).
-const OPT_STEPS: [&str; 6] = ["70% iterations", "supersampling 1x", "55% iterations", "1080p", "CPU off", "40% iterations"];
+/// (trails hide the extra noise), no supersampling, fewer still, a smaller
+/// picture (1080 lines, or Electric Sheep's frame), the GPU alone (when waiting on the CPU costs more than its share).
+const OPT_STEPS: [&str; 6] = ["70% iterations", "supersampling 1x", "55% iterations", "a smaller picture", "CPU off", "40% iterations"];
 
 /// The load settings: the share of a display frame the GPU's iterations get.
 const LOADS: [(&str, f32); 3] = [("full", 0.85), ("half", 0.42), ("light", 0.16)];
@@ -199,6 +200,10 @@ pub struct App {
     scale: f32,
     /// a fixed render size (Electric Sheep's), scaled to the window
     fixed: Option<(u32, u32)>,
+    /// `fixed` follows the window (`auto_size`), and is to be looked at again
+    /// (it stays as it is while a recording runs)
+    auto_size: bool,
+    refit: bool,
     /// samples per pixel every frame (--quality), else as many as 30 fps allows
     target_q: Option<f32>,
     rw: u32,
@@ -267,7 +272,9 @@ impl App {
             std::process::exit(1)
         });
         let (dw, dh) = if headless { (o.w, o.h) } else { win.drawable_size() };
-        let (rw, rh) = o.render.unwrap_or_else(|| render_size(dw, dh, o.scale));
+        let auto = o.auto_size && !headless;
+        let fixed = if auto && !o.fx.classic() && (o.load_level as usize) < LOADS.len() - 1 { Some(auto_size(dw, dh)) } else { o.render };
+        let (rw, rh) = fixed.unwrap_or_else(|| render_size(dw, dh, o.scale));
         let mut gpu = Gpu::new(g, rw, rh).unwrap_or_else(|e| {
             eprintln!("fleece: shader: {e}");
             std::process::exit(1)
@@ -361,7 +368,9 @@ impl App {
             fps: 0.0,
             quality: 0.0,
             scale: o.scale,
-            fixed: o.render,
+            fixed,
+            auto_size: auto,
+            refit: false,
             target_q: o.live_quality,
             rw,
             rh,
@@ -489,6 +498,10 @@ impl App {
             }
         }
         self.optimize_tick();
+        // the window changed during a recording: the picture's size follows now
+        if self.refit && self.rec.is_none() {
+            self.fit();
+        }
         // music waiting for the recorded instruments: begun once they are in,
         // or after 3 s with the synthesiser (and they from the next piece)
         if let Some((g, t0)) = self.music_pending
@@ -986,7 +999,8 @@ impl App {
             (
                 "RENDER",
                 vec![
-                    Item::new("800x592", 'e', self.fixed == Some(crate::ES_SIZE)),
+                    Item::new("Auto size", '0', self.auto_size),
+                    Item::new("800x592", 'e', !self.auto_size && self.fixed == Some(crate::ES_SIZE)),
                     Item::new("1080p", '1', lines(1080)),
                     Item::new("2K", '2', lines(1440)),
                     Item::new("4K", '4', lines(2160)),
@@ -1156,6 +1170,16 @@ impl App {
         if !self.win.is_fullscreen() && !self.win.is_maximized() {
             self.window = self.win.window_size();
         }
+        if self.auto_size {
+            // a video keeps one frame size: the picture's waits for its end
+            self.refit = self.rec.is_some();
+            if self.refit {
+                self.fixed = Some((self.rw, self.rh));
+            } else {
+                let small = self.fx.classic() || self.load as usize == LOADS.len() - 1;
+                self.fixed = Some(if small { crate::ES_SIZE } else { auto_size(dw, dh) });
+            }
+        }
         let (rw, rh) = self.fixed.unwrap_or_else(|| render_size(dw, dh, self.scale));
         self.set_render(rw, rh);
         self.hud_dirty = true;
@@ -1179,10 +1203,18 @@ impl App {
     /// ones an upscaled one.
     pub fn render_lines(&mut self, lines: u32) {
         self.fixed = None;
+        self.auto_size = false;
         let (dw, dh) = if self.headless { (self.rw, self.rh) } else { self.win.drawable_size() };
         self.scale = lines as f32 / dh.max(1) as f32;
         let (rw, rh) = render_size(dw, dh, self.scale);
         self.set_render(rw, rh);
+    }
+
+    /// Renders Electric Sheep's own frame, whatever the window.
+    fn render_es(&mut self) {
+        self.auto_size = false;
+        self.fixed = Some(crate::ES_SIZE);
+        self.set_render(crate::ES_SIZE.0, crate::ES_SIZE.1);
     }
 
     /// The GPU's buffers for a `rw` x `rh` picture. No memory for them even
@@ -1233,6 +1265,7 @@ impl App {
             supersample: self.supersample,
             use_cpu: self.r.use_cpu,
             fixed: self.fixed,
+            auto_size: self.auto_size,
             scale: self.scale,
             rw: self.rw,
             rh: self.rh,
@@ -1243,7 +1276,7 @@ impl App {
         self.budget = s.budget;
         self.r.use_cpu = s.use_cpu;
         if (s.supersample, s.rw, s.rh) != (self.supersample, self.rw, self.rh) {
-            (self.fixed, self.scale, self.supersample) = (s.fixed, s.scale, s.supersample);
+            (self.fixed, self.auto_size, self.scale, self.supersample) = (s.fixed, s.auto_size, s.scale, s.supersample);
             // (a recording begun while the optimizer tried another size)
             if (s.rw, s.rh) != (self.rw, self.rh) {
                 self.stop_recording();
@@ -1275,6 +1308,10 @@ impl App {
             // a new size would end a recording
             3 if self.rec.is_none() && self.fixed.is_none() && self.rh > 1080 => {
                 self.render_lines(1080);
+                true
+            }
+            3 if self.rec.is_none() && self.auto_size && self.rh > crate::ES_SIZE.1 => {
+                self.render_es();
                 true
             }
             4 if self.r.use_cpu && self.r.use_gpu && self.r.workers() > 0 => {
@@ -1507,9 +1544,10 @@ impl App {
             '1' => self.render_lines(1080),
             '2' => self.render_lines(1440),
             '4' => self.render_lines(2160),
-            'e' => {
-                self.fixed = Some(crate::ES_SIZE);
-                self.set_render(crate::ES_SIZE.0, crate::ES_SIZE.1);
+            'e' => self.render_es(),
+            '0' => {
+                self.auto_size = true;
+                self.fit();
             }
             // v2's effects
             'v' => {
@@ -1524,6 +1562,9 @@ impl App {
                     self.in_classic = true;
                     self.fx_saved = self.fx;
                     self.fx = Fx::CLASSIC;
+                }
+                if self.auto_size {
+                    self.fit();
                 }
                 // classic breeds from flam3's variations alone
                 self.show.flock.lock().unwrap().new_variations = !self.fx.classic();
@@ -1542,6 +1583,9 @@ impl App {
             // none of the CPU's cores
             '5' => {
                 self.set_load((self.load + 1) % LOADS.len() as u8);
+                if self.auto_size {
+                    self.fit();
+                }
             }
             '[' | ']' => {
                 let v = self.muted.take().unwrap_or(self.volume);
@@ -1782,6 +1826,7 @@ fn about(action: char) -> &'static str {
         'j' => "a second genre that drums for the first and lends it instruments",
         'y' => "a new piece of the same music",
         'a' => "the show moves to what the speakers play",
+        '0' => "as sharp a picture as suits the window, in Electric Sheep's shape",
         'e' => "Electric Sheep's own frame, scaled to the window",
         '1' | '2' | '4' => "renders at this many lines, in the window's shape",
         'x' => "finer buckets than pixels: smoother lines, slower",
@@ -1877,6 +1922,21 @@ fn try_histogram(gpu: &mut Gpu, rw: u32, rh: u32, ss: u32) -> Result<(), String>
         }
     }
 }
+
+/// The picture's size for a `dw` x `dh` window when none was asked for: Electric
+/// Sheep's frame, or the same shape with more pixels where the window would
+/// enlarge it much. A few sizes only, so that dragging the window's edge
+/// rarely starts the picture over; at the larger ones the histogram holds one
+/// bucket a pixel, no more of them than the small one's 2x2.
+fn auto_size(dw: u32, dh: u32) -> (u32, u32) {
+    let (w, h) = crate::ES_SIZE;
+    // how tall the picture stands in the window
+    let tall = (dh as f32).min(dw as f32 * h as f32 / w as f32);
+    AUTO_SIZES.iter().rev().find(|s| tall >= s.0).map_or((w, h), |s| s.1)
+}
+
+/// From this height of the picture in the window (pixels), this size.
+const AUTO_SIZES: [(f32, (u32, u32)); 2] = [(800.0, (1200, 888)), (1300.0, (1480, 1096))];
 
 fn render_size(dw: u32, dh: u32, scale: f32) -> (u32, u32) {
     let s = if scale > 0.0 { scale } else { (1080.0 / dh as f32).min(1.0) };
@@ -2172,5 +2232,33 @@ pub fn video(o: &Opts) {
             eprintln!("fleece: {e}");
             std::process::exit(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_picture_is_sized_for_the_window() {
+        let es = crate::ES_SIZE;
+        // the window it opens with, and anything smaller
+        assert_eq!(auto_size(973, 720), es);
+        assert_eq!(auto_size(300, 200), es);
+        // a wide or a tall window counts by what the picture can fill of it
+        assert_eq!(auto_size(4096, 700), es);
+        assert_eq!(auto_size(800, 3000), es);
+        let mut last = 0;
+        for h in (200..2400).step_by(7) {
+            let (w, l) = auto_size(h * 2, h);
+            assert!(l >= last, "{h}: {l} lines after {last}");
+            // Electric Sheep's shape to a pixel, and hardly ever more than the window shows
+            assert!((w as f32 - l as f32 * es.0 as f32 / es.1 as f32).abs() <= 1.0, "{w}x{l}");
+            assert!(l == es.1 || l as f32 <= h as f32 * 1.12, "{h}: {l}");
+            // no more buckets than the small picture's 2x2
+            assert!(w * l <= es.0 * es.1 * 4);
+            last = l;
+        }
+        assert!(auto_size(4096, 2160).1 > es.1);
     }
 }

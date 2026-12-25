@@ -80,6 +80,8 @@ pub struct Opts {
     pub fresh: bool,
     /// a fixed render size, scaled to the window (Electric Sheep's 800x592 by default)
     pub render: Option<(u32, u32)>,
+    /// no size or quality was asked for: the window chooses its picture's size
+    pub auto_size: bool,
     /// --quality in the window: samples per pixel every frame, at whatever frame rate that takes
     pub live_quality: Option<f32>,
     /// --video: x264 / VP9 quality (lower is better; 17 is near lossless)
@@ -139,7 +141,7 @@ fn usage() -> ! {
     eprintln!("              [--optimize on|off] [--supersample 1-4] [--taste on|off]");
     eprintln!("              [--load-level full|half|light] [--volume 0-100] [--stay on|off]");
     eprintln!("       the window starts with the size, effects, volume and load it was left with, unless they are given (--fresh: the defaults)");
-    eprintln!("       (default: Electric Sheep's 800x592 frame, scaled to the window, at 30 fps, with v2's");
+    eprintln!("       (default: Electric Sheep's frame, 800x592 or sharper in a large window, at 30 fps, with v2's");
     eprintln!("       effects: glow, short trails, auto levels, camera drift, motion for every sheep; --classic: none)");
     eprintln!("       --music GENRE: generated music the show follows ({}; or two, as polka+techno: the first's music, the second's drums); a video's soundtrack", music::cli_names());
     eprintln!("       fleece --shot OUT.png [--quality Q] [--angle DEG] [--breed N] [size]   one still");
@@ -245,6 +247,7 @@ fn parse_args(args: Vec<String>) -> Opts {
         credit: true,
         credit_secs: 10.0,
         supersample: None,
+        auto_size: false,
         fx: app::Fx::V2,
         taste: true,
         soundtrack: None,
@@ -558,6 +561,7 @@ fn parse_args(args: Vec<String>) -> Opts {
         None if !sized && o.scale == 0.0 && matches!(o.mode, Mode::Window | Mode::Frames) => Some(ES_SIZE),
         None => None,
     };
+    o.auto_size = render.is_none() && o.render.is_some() && !quality_given && o.mode == Mode::Window;
     if let (Some((rw, rh)), false) = (o.render, sized) {
         // a window of the picture's shape
         o.h = 720;
@@ -1264,6 +1268,12 @@ mod tests {
         };
         assert_eq!(sized(&[]), (1000, 700, Some(ES_SIZE)));
         assert_eq!(sized(&["1080p"]), (1920, 1080, None));
+        // the window sizes its picture itself only when nothing was asked for
+        let auto = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect()).auto_size;
+        assert!(auto(&[]) && auto(&["--fullscreen", "--load-level", "half"]));
+        for v in [&["--es"][..], &["1080p"], &["--native"], &["--quality", "2000"], &["--render", "640x480"], &["--frames", "9"], &["--scale", "0.5"]] {
+            assert!(!auto(v), "{v:?}");
+        }
         assert_eq!(sized(&["--es-hd"]), (1280, 720, Some(ES_HD_SIZE)));
         // the artist's credit is never left out by what an earlier run did
         assert!(sane_settings("--credit off").is_empty());
