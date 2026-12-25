@@ -2,8 +2,9 @@
 //! the frame loop that keeps the GPU's iteration budget filling the frame,
 //! the HUD and the keys.
 
+use crate::controls::{self, BAR, CARDS, Desk, MORE, NOTE, PANEL, REC, STATS, STRIP, TIP, TITLE};
 use crate::gpu::{self, Gpu};
-use crate::hud::{self, Icon, Item, Line};
+use crate::hud::{self, Icon, Line};
 use crate::render::{Renderer, Stats};
 use crate::sample::Sample;
 use crate::sdl::{self, Window};
@@ -84,25 +85,15 @@ const OPT_SETTLE: f64 = 1.5;
 const OPT_STEPS: [&str; 6] = ["70% iterations", "supersampling 1x", "55% iterations", "a smaller picture", "CPU off", "40% iterations"];
 
 /// The load settings: the share of a display frame the GPU's iterations get.
-const LOADS: [(&str, f32); 3] = [("full", 0.85), ("half", 0.42), ("light", 0.16)];
+pub const LOADS: [(&str, f32); 3] = [("full", 0.85), ("half", 0.42), ("light", 0.16)];
 
-/// The interface's cards on the GPU: what plays, how it runs, the controls,
-/// what the control under the mouse does, a note, the recording.
-const TITLE: usize = 0;
-const STATS: usize = 1;
-const CONTROLS: usize = 2;
-const TIP: usize = 3;
-const NOTE: usize = 4;
-const REC: usize = 5;
-/// the genres to pick from, and the sheep shown lately
-const PICK: usize = 6;
-const STRIP: usize = 7;
-const CARDS: usize = 8;
 /// Seconds the interface stays after the mouse last moved, the title card
 /// after a sheep comes up, a note, and the time cards take to fade.
 const STAY: f32 = 3.5;
 const TITLE_STAY: f32 = 7.0;
 const NOTE_STAY: f32 = 2.2;
+/// ... the line of a first launch (HINT)
+const HINT_STAY: f32 = 14.0;
 const FADE: f32 = 0.25;
 
 /// How strongly the music moves the picture (A: off, low, medium, high): a
@@ -143,6 +134,9 @@ pub struct App {
     /// Z: the optimizer at work, and what it last reported (and when)
     opt: Option<Optimize>,
     opt_note: Option<(String, Instant)>,
+    /// the optimizer was asked for (Z), not started by the window: only then
+    /// does it say what it tries
+    opt_asked: bool,
     /// the recorded instruments loading for the music (a note when they are in)
     samples_wait: bool,
     /// music asked for while they load (its id, and when): begun once they
@@ -155,6 +149,11 @@ pub struct App {
     /// once the mouse rests
     hud: bool,
     pinned: bool,
+    /// the panel of all controls is up over the bar (/)
+    more: bool,
+    /// the launches left that show what to try first, and until when this one does
+    hint: u8,
+    hint_until: Option<Instant>,
     ui_until: Instant,
     title_until: Instant,
     /// how far each card has faded in, and when that was
@@ -162,7 +161,9 @@ pub struct App {
     faded_at: Instant,
     /// what each card's bitmap was drawn from (drawn again when it changes)
     drawn: [String; CARDS],
-    /// the boxes with buttons (the genres, the sheep, the controls: drawable
+    /// where the cards are
+    desk: Desk,
+    /// the boxes with buttons (the panel, the sheep, the bar: drawable
     /// pixels: left, top, width, height) and the buttons on each
     boxes: [([f64; 4], Vec<hud::Button>); 3],
     /// the genres are up for the music ('n') or its drummer ('j')
@@ -346,6 +347,7 @@ impl App {
             budget: LOADS[0].1,
             opt: None,
             opt_note: None,
+            opt_asked: false,
             samples_wait: false,
             music_pending: None,
             speed: 4,
@@ -354,11 +356,16 @@ impl App {
             hud: o.hud,
             // a run without a window shows everything all the time
             pinned: headless || o.stay,
-            ui_until: Instant::now() + Duration::from_secs(6),
+            more: false,
+            hint: o.hint,
+            // (a fresh start is a first one, in tests too)
+            hint_until: (o.hint > 0 && o.music.is_none() && (!headless || o.fresh)).then(|| Instant::now() + Duration::from_secs_f32(HINT_STAY)),
+            ui_until: Instant::now() + Duration::from_secs_f32(if o.hint > 0 && o.music.is_none() { HINT_STAY } else { 6.0 }),
             title_until: Instant::now(),
             fades: [0.0; CARDS],
             faded_at: Instant::now(),
             drawn: Default::default(),
+            desk: Desk::default(),
             boxes: Default::default(),
             pick: None,
             thumbs: Vec::new(),
@@ -525,7 +532,7 @@ impl App {
         // (or 5 s later at the latest)
         let now = Instant::now();
         if self.auto_optimize.is_some_and(|t| now >= t && (self.r.gpu.specialised() || now >= t + std::time::Duration::from_secs(5))) {
-            self.auto_optimize = None;
+            (self.auto_optimize, self.opt_asked) = (None, false);
             if self.opt.is_none() {
                 self.optimize();
             }
@@ -692,42 +699,50 @@ impl App {
         self.note = Some((text, Instant::now() + Duration::from_secs_f32(secs)));
     }
 
-    /// Says what key `c` just did, while the controls that would show it are away.
+    /// Says what key `c` just did, unless its button is in sight and shows it.
     fn say(&mut self, c: char) {
         let c = if c == '=' { '+' } else { c };
+        let seen = self.fades[BAR] > 0.5 && self.button_centre(if matches!(c, '[' | ']') { hud::VOLUME } else { c }).is_some();
         let text = match c {
-            'h' if self.hud => "Controls: shown".to_string(),
+            'h' if self.hud => "Controls shown".to_string(),
             'h' => "Controls hidden: H brings them back".into(),
-            '\t' if self.pinned => "Controls: stay".into(),
-            '\t' => "Controls: fade when the mouse rests".into(),
-            _ if !self.hud || self.fades[CONTROLS] > 0.5 => return,
-            '^' => "Liked".into(),
-            '_' => "Disliked".into(),
-            'm' => "Breeding a mutation".into(),
+            '\t' if self.pinned => "Controls stay up".into(),
+            '\t' => "Controls fade when the mouse rests".into(),
+            // (these show nowhere at once)
+            '^' => "Liked: more sheep like this one".into(),
+            '_' => "Disliked: fewer sheep like that one".into(),
+            'm' => "Breeding a mutation of this sheep".into(),
+            _ if !self.hud || seen => return,
             '[' | ']' => format!("Volume: {:.0}%", self.volume * 100.0),
             '-' | '+' => format!("Speed: {}x", SPEEDS[self.speed]),
-            'p' => (if self.paused { "Paused: the picture refines" } else { "Playing" }).into(),
+            'p' => (if self.paused { "Paused: the picture gets finer" } else { "Playing" }).into(),
+            'n' if self.music_id().is_none() => "Music: off".into(),
             // these say so themselves, or show
-            's' | 'r' | 'f' | 'z' | '<' | '>' | ' ' | 'y' => return,
-            c => {
-                let rows = self.control_rows();
-                let Some(it) = rows.iter().flat_map(|r| &r.1).find(|it| it.action == c) else { return };
-                if it.value.is_empty() { format!("{}: {}", it.label, if it.on { "on" } else { "off" }) } else { it.say() }
-            }
+            's' | 'r' | 'f' | 'z' | '<' | '>' | ' ' | 'y' | MORE => return,
+            c => match controls::find(&self.state(), c) {
+                Some(it) if it.value.is_empty() => format!("Size: {}", it.label),
+                Some(it) => it.say(),
+                None => return,
+            },
         };
         self.tell(text, NOTE_STAY);
     }
 
-    /// The button at drawable pixel `p`: the genres lie over the rest.
+    /// The panel over the bar is up: all the controls, or the genres.
+    fn panel_up(&self) -> bool {
+        self.more || self.pick.is_some()
+    }
+
+    /// The button at drawable pixel `p`.
     fn button_at(&self, p: (f64, f64)) -> Option<char> {
-        let up = [self.pick.is_some(), self.strip_up, true];
+        let up = [self.panel_up(), self.strip_up, true];
         self.boxes.iter().zip(up).filter(|b| b.1 && self.hud).find_map(|(b, _)| hud::hit(&b.1, p.0, p.1))
     }
 
     /// Whether the mouse is over the controls.
     fn over_controls(&self) -> bool {
         let Some((mx, my)) = self.mouse else { return false };
-        let up = [self.pick.is_some(), self.strip_up, true];
+        let up = [self.panel_up(), self.strip_up, true];
         self.boxes.iter().zip(up).any(|(([x, y, w, h], _), up)| up && mx >= *x && mx < x + w && my >= *y && my < y + h)
     }
 
@@ -740,16 +755,16 @@ impl App {
         let up = self.hud && (self.pinned || self.paused || now < self.ui_until || self.over_controls());
         let mut want = [false; CARDS];
         want[TITLE] = up || (self.hud && now < self.title_until);
-        want[STATS] = up;
-        want[CONTROLS] = up;
-        want[TIP] = up && self.pick.is_none() && self.hover.is_some_and(|c| !about(c).is_empty());
+        want[STATS] = up && self.more && self.pick.is_none();
+        want[BAR] = up;
         if !up {
             self.pick = None;
         }
-        want[PICK] = self.pick.is_some();
+        want[PANEL] = up && self.panel_up();
+        // (the panel says it at its foot)
+        want[TIP] = up && !want[PANEL] && self.hover.is_some_and(|c| !controls::about(c).is_empty());
         // the sheep, where there is room for them and more than one
-        // (and not over the genres)
-        want[STRIP] = up && self.pick.is_none() && self.show.place().1 > 1 && dw as f32 >= 1000.0 * (dh as f32 / 1080.0).max(0.9) && dh >= 600;
+        want[STRIP] = up && !want[PANEL] && self.show.place().1 > 1 && dw as f32 >= 1000.0 * (dh as f32 / 1080.0).max(0.9) && dh >= 600;
         self.strip_up = want[STRIP];
         // whatever was said last, else (unless hidden) the optimizer's progress or result
         let told = self
@@ -757,11 +772,12 @@ impl App {
             .as_ref()
             .filter(|n| now < n.1)
             .map(|n| n.0.clone())
-            .or(self.opt.as_ref().filter(|_| self.hud).map(|o| {
+            .or(self.opt.as_ref().filter(|_| self.hud && self.opt_asked).map(|o| {
                 let fps = (self.frame - o.frame0) as f64 / o.t0.elapsed().as_secs_f64().max(0.1);
                 let what = o.step.map_or("measuring".to_string(), |i| format!("trying {}", OPT_STEPS[i]));
                 format!("Optimizing for {:.0} fps: {what}, {fps:.0} fps", 1.0 / self.period)
             }))
+            .or(self.hint_until.filter(|&t| self.hud && now < t).map(|_| controls::HINT.into()))
             .or(self.opt_note.as_ref().filter(|n| self.hud && n.1.elapsed().as_secs() < 6).map(|n| n.0.clone()));
         want[NOTE] = told.is_some();
         want[REC] = self.rec.is_some();
@@ -774,80 +790,81 @@ impl App {
             self.hud_at = now;
             self.hud_dirty = false;
         }
-        let (w, h) = (dw as f32, dh as f32);
-        let u = (h / 1080.0).min(w / 1400.0).max(0.9);
-        let m = (18.0 * u).round();
-        let narrow = w < 1000.0 * u;
+        self.desk.resize(dw, dh);
+        self.desk.up = want;
+        let (u, w) = (self.desk.u, self.desk.w);
+        let full = w - 2.0 * self.desk.m;
         let size = format!("{dw} {dh} ");
+        // the bar and the panel first: the others keep clear of them
+        if fresh && up {
+            let state = self.state();
+            let key = format!("{size}{:?}{state:?}", self.hover);
+            if key != self.drawn[BAR] {
+                let card = controls::bar_card(&state, &self.desk, self.hover);
+                self.set_box(2, BAR, card);
+                self.drawn[BAR] = key;
+            }
+            let key = format!("{size}{}{:?}{:?}{state:?}", self.desk.at[BAR][1], self.pick, self.hover);
+            if want[PANEL] && key != self.drawn[PANEL] {
+                let card = controls::panel(&state, self.pick, &self.desk, self.hover);
+                self.set_box(0, PANEL, card);
+                self.drawn[PANEL] = key;
+            }
+        }
         if fresh && want[TITLE] {
             let st = self.show.status();
-            let mut lines = vec![Line::new(19.0, true, &st.name, hud::BRIGHT)];
-            // the credit whole, on two lines where it is narrow
-            let parts = credit_parts(&st.name, &st.nick, st.nc);
-            let parts = if narrow { parts } else { vec![parts.join("  \u{b7}  ")] };
-            let room = if narrow { w - 2.0 * m } else { 0.62 * w };
-            for p in parts {
-                lines.extend(hud::wrap(&p, 12.5, u, room).into_iter().map(|l| Line::new(12.5, false, l, hud::SOFT)));
-            }
-            lines.push(Line::new(12.5, false, self.phase(&st).join("  \u{b7}  "), hud::FAINT));
-            self.lay(TITLE, &size, &lines, u, if narrow { w - 2.0 * m } else { 0.62 * w }, None, |_| (m, m));
+            let phase = want[STATS].then(|| self.phase(&st).join("  \u{b7}  "));
+            let lines = controls::title_lines(&st.name, credit_parts(&st.name, &st.nick, st.nc), phase, &self.desk);
+            self.lay(TITLE, &size, &lines, u, self.desk.title_room(), None, 0.0);
         }
-        // no room beside the title: the first line alone, under it
-        if fresh && want[STATS] && narrow {
-            let line = self.stats_lines().swap_remove(0);
-            self.lay(STATS, &size, &[line], u, w - 2.0 * m, None, |_| (m, m + 108.0 * u));
-        } else if fresh && want[STATS] {
-            let lines = self.stats_lines();
-            self.lay(STATS, &size, &lines, u, 0.34 * w, None, |c| (w - m - c.0, m));
+        // the recording's clock at the top right, the rest under it
+        if let Some(r) = &self.rec {
+            let sound = if r.wants_own() {
+                if self.music.is_some() { "with the music" } else { "the music is off" }
+            } else if r.has_sound() {
+                "with sound"
+            } else if self.music_pending.is_some() {
+                "the music is loading"
+            } else {
+                "no sound"
+            };
+            let line = controls::rec_line(r.seconds() as u64, sound, self.burn_credit);
+            let key = format!("{size}{}", self.desk.side_top(REC));
+            self.lay(REC, &key, &[line], u, self.desk.side_room(), Some(Icon::Record), 0.0);
         }
-        if fresh && want[CONTROLS] {
-            let rows = self.control_rows();
-            let mut key = format!("{size}{:?}", self.hover);
-            for it in rows.iter().flat_map(|r| &r.1) {
-                key += &format!("|{}{}{}{:?}", it.action, it.say(), it.on, it.icon);
+        if fresh && want[STATS] {
+            let mut lines = self.stats_lines();
+            // no room beside the title: the first line alone
+            if self.desk.narrow {
+                lines.truncate(1);
             }
-            if key != self.drawn[CONTROLS] {
-                let card = hud::controls(&rows, u, w - 2.0 * m, self.hover);
-                let (x, y) = (((w - card.w as f32) / 2.0).round() as i32, (h - m) as i32 - card.h as i32);
-                self.set_box(2, CONTROLS, card, x, y);
-                self.drawn[CONTROLS] = key;
-            }
+            let key = format!("{size}{}", self.desk.side_top(STATS));
+            self.lay(STATS, &key, &lines, u, self.desk.side_room(), None, 0.0);
         }
-        if fresh && want[PICK] {
-            self.lay_genres(&size, u, w - 2.0 * m, m);
+        // not over the panel, in a low window
+        if want[STATS] && self.desk.at[STATS][1] + self.desk.at[STATS][3] > self.desk.floor() {
+            self.fades[STATS] = 0.0;
         }
         if fresh && want[STRIP] {
-            self.lay_strip(&size, u, w, m);
+            self.lay_strip(&size);
         }
         // the tip over its button, a note above the controls (or where they were)
-        let top = if self.pick.is_some() { self.boxes[0].0[1] } else { self.boxes[2].0[1] };
-        let above = if up { top as f32 } else { h } - m * 0.6;
-        if let (true, Some(b)) = (want[TIP], self.hover.and_then(|c| self.boxes.iter().flat_map(|b| &b.1).find(|b| b.action == c)).copied()) {
-            let line = Line::new(12.5, true, format!("{}  ", hud::key_name(b.action)), hud::BRIGHT).and(about(b.action), hud::SOFT);
+        if let (true, Some(b)) = (want[TIP], self.hover.and_then(|c| self.boxes[2].1.iter().find(|b| b.action == c)).copied()) {
+            let line = controls::tip_line(&controls::foot(&self.state(), None, Some(b.action)));
             let mid = (b.x0 + b.x1) as f32 / 2.0;
-            self.lay(TIP, &format!("{size}{mid}"), &[line], u, w - 2.0 * m, None, |c| {
-                ((mid - c.0 / 2.0).clamp(m, (w - m - c.0).max(m)), above - c.1)
-            });
+            self.lay(TIP, &format!("{size}{mid}"), &[line], u, full, None, mid);
         }
         if let Some(text) = told {
-            let lift = if self.fades[TIP] > 0.0 { 44.0 * u } else { 0.0 };
-            let line = Line::new(15.0, false, text, hud::BRIGHT);
-            self.lay(NOTE, &format!("{size}{above}{lift}"), &[line], u, w - 2.0 * m, None, |c| ((w - c.0) / 2.0, above - lift - c.1));
-        }
-        if let Some(r) = &self.rec {
-            let s = r.seconds() as u64;
-            let line = Line::new(14.0, true, format!("{}:{:02}", s / 60, s % 60), hud::BRIGHT);
-            let line = line.and(if r.wants_own() { if self.music.is_some() { "   with the music" } else { "   the music is off" } } else if r.has_sound() { "   with sound" } else if self.music_pending.is_some() { "   the music is loading" } else { "   no sound" }, hud::SOFT);
-            let line = line.and(if self.burn_credit { "   R stops" } else { "   credit in metadata only   R stops" }, hud::FAINT);
-            // between the other two cards where it fits, else below them
-            let y = if w >= 1500.0 * u { m } else if narrow { m + 152.0 * u } else { m + 92.0 * u };
-            self.lay(REC, &format!("{size}{y}"), &[line], u, w - 2.0 * m, Some(Icon::Record), |c| ((w - c.0) / 2.0, y));
+            let lines = controls::note_lines(&text, &self.desk);
+            let key = format!("{size}{}{}", self.desk.floor(), want[TIP]);
+            self.lay(NOTE, &key, &lines, u, full, None, 0.0);
         }
         (0..CARDS).filter(|&i| self.fades[i] > 0.0).map(|i| (i, self.fades[i] * self.fades[i] * (3.0 - 2.0 * self.fades[i]))).collect()
     }
 
-    /// Puts a card with buttons at (`x`, `y`), as box `b`.
-    fn set_box(&mut self, b: usize, i: usize, mut card: hud::Card, x: i32, y: i32) {
+    /// Puts card `i` with buttons in its place, as box `b`.
+    fn set_box(&mut self, b: usize, i: usize, mut card: hud::Card) {
+        let (x, y) = self.desk.put(i, (card.w, card.h), 0.0);
         self.r.gpu.set_card(i, x, y, card.w, card.h, &card.px);
         for k in &mut card.buttons {
             (k.x0, k.x1, k.y0, k.y1) = (k.x0 + x, k.x1 + x, k.y0 + y, k.y1 + y);
@@ -855,36 +872,14 @@ impl App {
         self.boxes[b] = ([x as f64, y as f64, card.w as f64, card.h as f64], card.buttons);
     }
 
-    /// The genres, over the controls.
-    fn lay_genres(&mut self, size: &str, u: f32, max_w: f32, m: f32) {
-        use crate::music::{GENRES, parts};
-        let drummer = self.pick == Some('j');
-        let primary = self.music_id().map(|id| parts(id).0);
-        let (name, base, none, at) = if drummer { ("DRUMMER", hud::DRUMMER, "its own", self.music_with) } else { ("MUSIC", hud::GENRE, "off", primary) };
-        let key = format!("{size}{drummer}{at:?}{primary:?}{:?}", self.hover);
-        if key == self.drawn[PICK] {
-            return;
-        }
-        let mut items = vec![Item::new(none, hud::button_code(base, 0), at.is_none())];
-        // a genre does not drum for itself
-        items.extend(GENRES.iter().enumerate().filter(|g| !drummer || Some(g.0) != primary).map(|(i, g)| Item::new(g.to_lowercase(), hud::button_code(base, i + 1), at == Some(i))));
-        let card = hud::controls(&[(name, items)], u, max_w.min(980.0 * u), self.hover);
-        let [dx, dy, dw, _] = self.boxes[2].0;
-        let x = (dx + (dw - card.w as f64) / 2.0).round() as i32;
-        let y = (dy - 0.5 * m as f64 - card.h as f64).round() as i32;
-        self.set_box(0, PICK, card, x, y);
-        self.drawn[PICK] = key;
-    }
-
     /// The sheep shown lately, down the right side.
-    fn lay_strip(&mut self, size: &str, u: f32, w: f32, m: f32) {
-        let top = m + 114.0 * u;
-        let room = self.boxes[2].0[1] as f32 - top - m;
-        let (_, th, gap) = hud::STRIP;
-        let n = (((room / u - gap) / (th + gap)) as usize).min(6);
+    fn lay_strip(&mut self, size: &str) {
+        let u = self.desk.u;
+        let top = self.desk.side_top(STRIP);
+        let n = self.desk.strip_len();
         let here = self.show.place().0 - 1;
         let sheep = self.show.around(n);
-        let key = format!("{size}{here}{:?}{:?}", self.hover, sheep.iter().map(|s| (s.1, self.thumbs.iter().any(|t| t.0 == s.1))).collect::<Vec<_>>());
+        let key = format!("{size}{top}{n}{here}{:?}{:?}", self.hover, sheep.iter().map(|s| (s.1, self.thumbs.iter().any(|t| t.0 == s.1))).collect::<Vec<_>>());
         if key == self.drawn[STRIP] {
             return;
         }
@@ -898,8 +893,7 @@ impl App {
             self.boxes[1] = Default::default();
         } else {
             let card = hud::strip(&items, u, self.hover);
-            let x = (w - m) as i32 - card.w as i32;
-            self.set_box(1, STRIP, card, x, top as i32);
+            self.set_box(1, STRIP, card);
         }
         self.drawn[STRIP] = key;
     }
@@ -918,9 +912,10 @@ impl App {
         self.hud_dirty = true;
     }
 
-    /// Draws card `i` of `lines` (unless it is as it was), placed by its size.
+    /// Draws card `i` of `lines` (unless it is as it was) in its place (a tip:
+    /// over `mid`).
     #[allow(clippy::too_many_arguments)]
-    fn lay(&mut self, i: usize, key: &str, lines: &[Line], u: f32, max_w: f32, icon: Option<Icon>, at: impl Fn((f32, f32)) -> (f32, f32)) {
+    fn lay(&mut self, i: usize, key: &str, lines: &[Line], u: f32, max_w: f32, icon: Option<Icon>, mid: f32) {
         let mut key = key.to_string();
         for p in lines.iter().flat_map(|l| &l.parts) {
             key.push('|');
@@ -930,8 +925,8 @@ impl App {
             return;
         }
         let c = hud::text_card(lines, u, max_w, icon);
-        let (x, y) = at((c.w as f32, c.h as f32));
-        self.r.gpu.set_card(i, x.round() as i32, y.round() as i32, c.w, c.h, &c.px);
+        let (x, y) = self.desk.put(i, (c.w, c.h), mid);
+        self.r.gpu.set_card(i, x, y, c.w, c.h, &c.px);
         self.drawn[i] = key;
     }
 
@@ -979,78 +974,35 @@ impl App {
         lines
     }
 
-    /// The controls, in rows: the show, how it looks, the sound, the
-    /// renderer. Each is lit when its setting is on.
-    fn control_rows(&self) -> Vec<(&'static str, Vec<Item>)> {
-        use crate::music::GENRES;
-        let f = &self.fx;
-        let classic = self.in_classic || f.classic();
-        let lines = |n: u32| self.fixed.is_none() && self.rh == n;
-        let genre = |g: usize| GENRES[g].to_lowercase();
-        let mut sound = vec![
-            Item::new("Music", 'n', self.music_id().is_some()).value(self.music_id().map_or("off".into(), |id| genre(crate::music::parts(id).0))),
-            Item::new("Drummer", 'j', self.music_with.is_some()).value(self.music_with.map_or("its own".into(), genre)),
-        ];
-        if self.music.is_some() {
-            sound.push(Item::new("Next song", 'y', false));
-            let v = if self.muted.is_some() { "muted".into() } else { format!("{:.0}%", self.volume * 100.0) };
-            sound.push(Item::new("Volume", hud::VOLUME, self.muted.is_none()).value(v));
+    /// What the controls show.
+    fn state(&self) -> controls::State {
+        use controls::Size;
+        let lines = [1080, 1440, 2160].into_iter().find(|&n| self.fixed.is_none() && self.rh == n);
+        controls::State {
+            paused: self.paused,
+            speed: SPEEDS[self.speed],
+            rating: self.show.status().rating,
+            mutating: self.show.mutating(),
+            recording: self.rec.is_some(),
+            fullscreen: !self.headless && self.win.is_fullscreen(),
+            pinned: self.pinned,
+            more: self.more,
+            fx: self.fx,
+            classic: self.in_classic || self.fx.classic(),
+            music: self.music_id().map(|id| crate::music::parts(id).0),
+            drummer: self.music_with,
+            volume: self.muted.is_none().then_some(self.volume),
+            size: if self.auto_size { Size::Auto } else if self.fixed == Some(crate::ES_SIZE) { Size::Es } else { lines.map_or(Size::Other, Size::Lines) },
+            supersample: self.r.gpu.os,
+            supersample_auto: self.supersample == 0,
+            blur: self.blur,
+            gpu: self.r.use_gpu,
+            cpu: self.r.use_cpu && self.r.workers() > 0,
+            credit: self.burn_credit,
+            load: self.load,
+            optimizing: self.opt.is_some() && self.opt_asked,
+            hz: 1.0 / self.period,
         }
-        sound.push(Item::new("Follow the sound", 'a', f.audio > 0).value(["off", "low", "medium", "high"][f.audio as usize % 4]));
-        let mut look = vec![
-            Item::new("Style", 'v', !classic).value(if classic { "classic" } else { "v2" }),
-            Item::new("Glow", 'o', f.glow > 0).value(["off", "subtle", "soft", "strong"][f.glow as usize % 4]),
-            Item::new("Trails", 't', f.trails > 0).value(["off", "short", "long"][f.trails as usize % 3]),
-            Item::new("Levels", 'l', f.levels),
-            Item::new("Drift", 'd', f.drift),
-            Item::new("Hue", 'u', f.hue),
-            Item::new("Wobble", 'w', f.wobble),
-            Item::new("3D", '3', f.tilt > 0).value(["off", "tilt", "tilt, focus"][f.tilt as usize % 3]),
-            Item::new("Backdrop", 'i', f.backdrop),
-        ];
-        if f.levels {
-            look[3].value = format!("{:+.1}", self.exposure / 2f64.ln()).replace("-0.0", "+0.0");
-        }
-        vec![
-            (
-                "SHOW",
-                vec![
-                    Item::new("", '<', false).icon(Icon::Previous),
-                    Item::new(if self.paused { "Play" } else { "Pause" }, 'p', self.paused).icon(if self.paused { Icon::Play } else { Icon::Pause }),
-                    Item::new("", '>', false).icon(Icon::Next),
-                    Item::new("Like", '^', false),
-                    Item::new("Dislike", '_', false),
-                    Item::new("Mutate", 'm', self.show.mutating()),
-                    Item::new("Slower", '-', false),
-                    Item::new("Faster", '+', false).value(format!("{}x", SPEEDS[self.speed])),
-                    Item::new("Record", 'r', self.rec.is_some()).icon(Icon::Record),
-                    Item::new("Save", 's', false),
-                    Item::new("Fullscreen", 'f', !self.headless && self.win.is_fullscreen()),
-                    Item::new("Stay", '\t', self.pinned),
-                    Item::new("Hide", 'h', false),
-                    Item::new("Quit", 'q', false),
-                ],
-            ),
-            ("LOOK", look),
-            ("SOUND", sound),
-            (
-                "RENDER",
-                vec![
-                    Item::new("Auto size", '0', self.auto_size),
-                    Item::new("800x592", 'e', !self.auto_size && self.fixed == Some(crate::ES_SIZE)),
-                    Item::new("1080p", '1', lines(1080)),
-                    Item::new("2K", '2', lines(1440)),
-                    Item::new("4K", '4', lines(2160)),
-                    Item::new("Supersample", 'x', self.r.gpu.os > 1).value(format!("{}x{}", self.r.gpu.os, if self.supersample == 0 { " auto" } else { "" })),
-                    Item::new("Motion blur", 'b', self.blur),
-                    Item::new("GPU", 'g', self.r.use_gpu),
-                    Item::new("CPU", 'c', self.r.use_cpu && self.r.workers() > 0),
-                    Item::new("Credit in recordings", 'k', self.burn_credit),
-                    Item::new("Load", '5', self.load == 0).value(LOADS[self.load as usize].0),
-                    Item::new("Optimize", 'z', self.opt.is_some()).value(format!("{:.0} fps", 1.0 / self.period)),
-                ],
-            ),
-        ]
     }
 
     /// The window's mouse coordinates in drawable pixels.
@@ -1079,12 +1031,15 @@ impl App {
     /// fullscreen. False to quit.
     pub fn click(&mut self, p: (f64, f64), clicks: u8) -> bool {
         self.mouse_moved(p);
-        if self.hud && self.fades[CONTROLS] > 0.5 {
+        if self.hud && self.fades[BAR] > 0.5 {
             if let Some(c) = self.button_at(p) {
                 self.hud_dirty = true;
                 match c {
                     // the genres to pick from, or away again
-                    'n' | 'j' => self.pick = if self.pick == Some(c) { None } else { Some(c) },
+                    'n' | 'j' => {
+                        self.pick = if self.pick == Some(c) { None } else { Some(c) };
+                        self.hint_until = None;
+                    }
                     c => return self.key(c),
                 }
                 return true;
@@ -1108,7 +1063,7 @@ impl App {
     /// The wheel over the music's buttons goes through the genres, up being
     /// back; false when the mouse is on neither.
     fn wheel_genre(&mut self, back: bool) -> bool {
-        match self.hover.filter(|_| self.hud && self.fades[CONTROLS] > 0.5) {
+        match self.hover.filter(|_| self.hud && self.fades[BAR] > 0.5) {
             Some('n') => self.cycle_music(back),
             Some('j') => self.cycle_secondary(back),
             Some(hud::VOLUME) => _ = self.key(if back { ']' } else { '[' }),
@@ -1118,10 +1073,26 @@ impl App {
         true
     }
 
-    /// Where the button for key `c` is (drawable pixels), for testing clicks.
+    /// Where the button for key `c` is (drawable pixels), if it is up.
     pub fn button_centre(&self, c: char) -> Option<(f64, f64)> {
-        let b = self.boxes.iter().flat_map(|b| &b.1).find(|b| b.action == c)?;
+        let up = [self.panel_up(), self.strip_up, true];
+        let b = self.boxes.iter().zip(up).filter(|b| b.1).flat_map(|(b, _)| &b.1).find(|b| b.action == c)?;
         Some(((b.x0 + b.x1) as f64 / 2.0, (b.y0 + b.y1) as f64 / 2.0))
+    }
+
+    /// Clicks key `c`'s button, in a headless run.
+    fn click_button(&mut self, c: char) {
+        // the cards as they are after the last click
+        let (w, h) = self.screen();
+        self.hud_dirty = true;
+        self.interface(w, h);
+        match self.button_centre(c) {
+            Some(p) => {
+                println!("click {} at {:.0},{:.0}", c.to_ascii_uppercase(), p.0, p.1);
+                self.click(p, 1);
+            }
+            None => println!("click {}: no button", c.to_ascii_uppercase()),
+        }
     }
 
     /// Handles the window's events; false to quit.
@@ -1168,6 +1139,8 @@ impl App {
                     match k {
                         // first the genres away, then out
                         sdl::K_ESCAPE if self.pick.is_some() => (self.pick, self.hud_dirty) = (None, true),
+                        // (or the panel, while it shows)
+                        sdl::K_ESCAPE if self.more && self.hud && self.fades[BAR] > 0.5 => (self.more, self.hud_dirty) = (false, true),
                         sdl::K_ESCAPE => return false,
                         // these always have a key() that goes on
                         sdl::K_UP => _ = self.key('^'),
@@ -1418,6 +1391,14 @@ impl App {
             }
             next += 1;
         }
+        // by itself: a word only when it changed the picture
+        if !self.opt_asked {
+            println!("fleece: optimized: {:.0} fps, {}", o.fps_before, if o.kept.is_empty() { "nothing changed".to_string() } else { o.kept.join(", ") });
+            if !o.kept.is_empty() {
+                self.opt_note = Some((format!("Eased the work to keep up with the display: {:.0} fps (Z tries again)", o.fps_before), Instant::now()));
+            }
+            return;
+        }
         let what = if o.kept.is_empty() { "nothing changed".to_string() } else { o.kept.join(", ") };
         let note = if o.fps_before >= target {
             format!("Optimized: {:.0} fps ({what})", o.fps_before)
@@ -1495,6 +1476,8 @@ impl App {
     /// secondary), and turns audio on so the show follows it.
     pub fn start_music(&mut self, genre: usize) {
         self.music_with = crate::music::parts(genre).1;
+        // found: no more launches need to say where it is
+        self.hint = 0;
         if self.headless {
             // never sound from a run without a window
             eprintln!("fleece: no music without a window (a video takes --music as its soundtrack)");
@@ -1573,6 +1556,8 @@ impl App {
         if "e124xcgr".contains(c) && self.settle() && c == 'r' {
             self.auto_optimize = Some(Instant::now() + Duration::from_secs(1));
         }
+        // the first launch's line has done its work
+        self.hint_until = None;
         match c {
             'q' => return false,
             ' ' | '>' => self.show.skip(),
@@ -1664,7 +1649,18 @@ impl App {
             c if (hud::GENRE..hud::DRUMMER).contains(&(c as u32)) => self.set_primary((c as usize - hud::GENRE as usize).checked_sub(1)),
             c if (hud::DRUMMER..hud::SHEEP).contains(&(c as u32)) => self.set_drummer((c as usize - hud::DRUMMER as usize).checked_sub(1)),
             c if (hud::SHEEP..hud::VOLUME as u32).contains(&(c as u32)) => self.go_to = self.show.id_at(c as usize - hud::SHEEP as usize),
-            'z' => self.optimize(),
+            // (while the window's own is under way: from here on it says what it does)
+            'z' if self.opt.is_some() && !self.opt_asked => self.opt_asked = true,
+            'z' => {
+                self.opt_asked = true;
+                self.optimize();
+            }
+            // from hidden or faded, up with all of them
+            MORE => {
+                self.more = !self.more || self.pick.is_some() || !self.hud || self.fades[BAR] < 0.5;
+                (self.hud, self.pick) = (true, None);
+                self.ui_until = Instant::now() + Duration::from_secs_f32(if self.more { 8.0 } else { STAY });
+            }
             'n' => self.cycle_music(false),
             'j' => self.cycle_secondary(false),
             'y' => {
@@ -1806,7 +1802,7 @@ impl App {
         // in classic, v2's set as V would bring it back
         let f = if self.in_classic { &self.fx_saved } else { &self.fx };
         let text = format!(
-            "--glow {}\n--trails {}\n--tilt {}\n--levels {}\n--drift {}\n--hue {}\n--wobble {}\n--backdrop {}\n--volume {:.0}\n--load-level {}\n--stay {}\n--window {}x{}\n",
+            "--glow {}\n--trails {}\n--tilt {}\n--levels {}\n--drift {}\n--hue {}\n--wobble {}\n--backdrop {}\n--volume {:.0}\n--load-level {}\n--stay {}\n--window {}x{}\n--hint {}\n",
             f.glow,
             f.trails,
             f.tilt,
@@ -1820,6 +1816,7 @@ impl App {
             on(self.pinned),
             self.window.0,
             self.window.1,
+            self.hint.saturating_sub(1),
         );
         if let Err(e) = crate::flam3::replace(&crate::settings_path(), &text) {
             eprintln!("fleece: could not save the settings: {e}");
@@ -1879,51 +1876,6 @@ fn step(at: Option<usize>, n: usize, back: bool) -> Option<usize> {
         (None, true) => n.checked_sub(1),
         (Some(i), false) => Some(i + 1).filter(|&i| i < n),
         (Some(i), true) => i.checked_sub(1),
-    }
-}
-
-/// What a control does, for the tip over it.
-fn about(action: char) -> &'static str {
-    match action {
-        '<' => "the sheep before",
-        '>' => "the next sheep, morphing in",
-        '^' => "more sheep like this one",
-        '_' => "fewer sheep like this one",
-        'm' => "breeds a mutation of this sheep and morphs into it",
-        'p' => "holds the sheep still while its picture refines",
-        '-' => "turns the show slower",
-        '+' => "turns the show faster",
-        'r' => "records the show to ~/Videos, without the controls",
-        's' => "saves the picture and its genome to ~/Pictures/fleece",
-        'f' => "fills the screen, as a double click does",
-        '\t' => "keeps the controls up instead of fading them",
-        'h' => "puts the controls away until H is pressed again",
-        'q' => "saves the flock and closes",
-        'v' => "Electric Sheep's show as it was, or with fleece's effects",
-        'o' => "light spilling from the bright parts",
-        't' => "each frame blended with the ones before",
-        'l' => "brings dim and glaring sheep to an even brightness",
-        'd' => "a slow camera move",
-        'u' => "the palette's hues turning slowly",
-        'w' => "a little motion of its own for every sheep",
-        '3' => "the flame tilted back in perspective, then with depth of field",
-        'i' => "the picture carried on, out of focus, where black bars would be",
-        'n' => "music made up as it plays: a click shows the genres, the wheel or N goes through them",
-        'j' => "a second genre that drums for the first and lends it instruments",
-        'y' => "a new piece of the same music",
-        'a' => "the show moves to what the speakers play",
-        '0' => "as sharp a picture as suits the window, in Electric Sheep's shape",
-        'e' => "Electric Sheep's own frame, scaled to the window",
-        '1' | '2' | '4' => "renders at this many lines, in the window's shape",
-        'x' => "finer buckets than pixels: smoother lines, slower",
-        'b' => "blurs along the motion within each frame",
-        'g' => "iterates on the graphics card",
-        'c' => "iterates on the processor's cores",
-        'k' => "writes the artists' credit into the picture of recordings",
-        '5' => "how much of the graphics card and processor the show takes",
-        hud::VOLUME => "mutes the music; the wheel here, or [ and ], changes how loud it is",
-        'z' => "finds the settings that keep up with the display",
-        _ => "",
     }
 }
 
@@ -2092,13 +2044,14 @@ pub fn headless(o: &Opts) {
                     }
                     'R' => app.toggle_recording(),
                     // other capitals click the HUD's button for that key
-                    c if c.is_ascii_uppercase() => match app.button_centre(c.to_ascii_lowercase()) {
-                        Some(p) => {
-                            println!("click {c} at {:.0},{:.0}", p.0, p.1);
-                            app.click(p, 1);
+                    c if c.is_ascii_uppercase() => {
+                        // (one of the panel's: that is opened first, by its own button)
+                        let c = c.to_ascii_lowercase();
+                        if app.button_centre(c).is_none() && controls::find(&app.state(), c).is_some() {
+                            app.click_button(MORE);
                         }
-                        None => println!("click {c}: no button"),
-                    },
+                        app.click_button(c);
+                    }
                     c => {
                         app.key(c);
                     }
