@@ -572,8 +572,8 @@ impl App {
     }
 
     /// Keeps the GPU's work on a frame at `budget` of the display's frame
-    /// time: the iterations get what the frame's other passes leave (a
-    /// quarter of a round at the least).
+    /// time: the iterations get what the frame's other passes leave (half a
+    /// round at the least).
     fn adapt(&mut self) {
         let Some(per) = self.r.gpu.round_ms.median().filter(|&ms| ms > 0.0) else { return };
         let rest = self.r.gpu.rest_ms.median().unwrap_or(1.5);

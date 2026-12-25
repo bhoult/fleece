@@ -71,8 +71,9 @@ impl Recent {
     }
 }
 
-/// The least of a round a frame gets: past that the picture is all grain.
-pub const LEAST_ROUND: f32 = 0.25;
+/// The least of a round a frame gets: half looks much like a whole one, a
+/// quarter loses faint lines and shows its grain.
+pub const LEAST_ROUND: f32 = 0.5;
 
 /// The rounds of iterate for the next frame, `now` being the last one's: what
 /// `budget` ms leave beside the other passes' `rest`, at `per` ms a round.
@@ -1238,7 +1239,7 @@ mod tests {
 
     #[test]
     fn the_budget_settles_and_recovers_after_a_heavy_sheep() {
-        for (budget, rest) in [(14.2, 1.5), (7.0, 1.5), (2.7, 1.5), (5.9, 1.0)] {
+        for (budget, rest) in [(14.2, 1.5), (7.0, 1.5), (3.5, 1.5), (5.9, 1.0)] {
             // a sheep six times as heavy from frame 100 to 200
             let v = run(300, budget, rest, |f| if (100..200).contains(&f) { 3.0 } else { 0.5 });
             for (from, to) in [(25, 100), (112, 200), (225, 300)] {
