@@ -2005,18 +2005,16 @@ fn try_histogram(gpu: &mut Gpu, rw: u32, rh: u32, ss: u32) -> Result<(), String>
 
 /// The picture's size for a `dw` x `dh` window when none was asked for: Electric
 /// Sheep's frame, or the same shape with more pixels where the window would
-/// enlarge it much. A few sizes only, so that dragging the window's edge
-/// rarely starts the picture over; at the larger ones the histogram holds one
-/// bucket a pixel, no more of them than the small one's 2x2.
+/// enlarge it much. Two sizes only, so that dragging the window's edge rarely
+/// starts the picture over. The larger one's histogram holds one bucket a
+/// pixel, fewer than the small one's 2x2, for the same work a frame: thinner
+/// lines for hardly more grain (at 1480x1096 the grain showed on a 4K screen).
 fn auto_size(dw: u32, dh: u32) -> (u32, u32) {
     let (w, h) = crate::ES_SIZE;
     // how tall the picture stands in the window
     let tall = (dh as f32).min(dw as f32 * h as f32 / w as f32);
-    AUTO_SIZES.iter().rev().find(|s| tall >= s.0).map_or((w, h), |s| s.1)
+    if tall >= 800.0 { (w * 3 / 2, h * 3 / 2) } else { (w, h) }
 }
-
-/// From this height of the picture in the window (pixels), this size.
-const AUTO_SIZES: [(f32, (u32, u32)); 2] = [(800.0, (1200, 888)), (1300.0, (1480, 1096))];
 
 fn render_size(dw: u32, dh: u32, scale: f32) -> (u32, u32) {
     let s = if scale > 0.0 { scale } else { (1080.0 / dh as f32).min(1.0) };
