@@ -400,8 +400,10 @@ impl App {
     /// overrides the adaptive budget (video).
     pub fn frame(&mut self, dt: f64, fixed: Option<u32>) -> Option<Stats> {
         let audio = self.audio_levels();
-        // a recording takes the sound from when audio or music is on
-        let sound = (self.fx.audio > 0 || self.music.is_some()) && self.track.is_none();
+        // a recording takes the sound from when audio or music is on (music
+        // whose instruments are still loading: from when it begins, or the
+        // recording would settle on what the speakers play)
+        let sound = (self.fx.audio > 0 || self.music.is_some()) && self.music_pending.is_none() && self.track.is_none();
         self.record_sound(sound);
         let k = AUDIO_STRENGTH[self.fx.audio as usize % 4];
         let [loud, _, _, _, high, beat] = audio.map(|v| v as f64 * k);
@@ -785,7 +787,7 @@ impl App {
         if let Some(r) = &self.rec {
             let s = r.seconds() as u64;
             let line = Line::new(14.0, true, format!("{}:{:02}", s / 60, s % 60), hud::BRIGHT);
-            let line = line.and(if r.wants_own() { if self.music.is_some() { "   with the music" } else { "   the music is off" } } else if r.has_sound() { "   with sound" } else { "   no sound" }, hud::SOFT);
+            let line = line.and(if r.wants_own() { if self.music.is_some() { "   with the music" } else { "   the music is off" } } else if r.has_sound() { "   with sound" } else if self.music_pending.is_some() { "   the music is loading" } else { "   no sound" }, hud::SOFT);
             let line = line.and(if self.burn_credit { "   R stops" } else { "   credit in metadata only   R stops" }, hud::FAINT);
             // between the other two cards where it fits, else below them
             let y = if w >= 1500.0 * u { m } else if narrow { m + 152.0 * u } else { m + 92.0 * u };
