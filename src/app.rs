@@ -1933,10 +1933,12 @@ fn about(action: char) -> &'static str {
 pub fn credit_parts(name: &str, nick: &str, nc: bool) -> Vec<String> {
     if name.contains("electricsheep.") {
         let lic = if nc { "CC BY-NC" } else { "CC BY" };
-        let by = if nick.is_empty() { String::new() } else { format!("  ·  design by {nick}") };
+        let by = if nick.is_empty() { String::new() } else { format!("  ·  design by {}", crate::breed::few_designers(nick)) };
         vec!["Artwork by Scott Draves and the Electric Sheep".into(), format!("electricsheep.org  ·  {lic}{by}")]
     } else {
-        vec!["Fractal flames: flam3 by Scott Draves (GPL)".into(), "New sheep bred by fleece".into()]
+        // (bred from a designed sheep, its own name lost on the way)
+        let by = if nick.is_empty() { String::new() } else { format!("  ·  from designs by {}", crate::breed::few_designers(nick)) };
+        vec!["Fractal flames: flam3 by Scott Draves (GPL)".into(), format!("New sheep bred by fleece{by}")]
     }
 }
 

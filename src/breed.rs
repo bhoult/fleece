@@ -211,13 +211,38 @@ pub fn cross(a: &Genome, b: &Genome, r: &mut Rng) -> Genome {
     out.name = format!("{} x {} ({what})", short(&a.name), short(&b.name));
     out.curated = false;
     out.nc = a.nc || b.nc;
-    out.nick = match (a.nick.is_empty(), b.nick.is_empty()) {
-        (false, false) if a.nick != b.nick => format!("{} and {}", a.nick, b.nick),
-        (false, _) => a.nick.clone(),
-        (_, false) => b.nick.clone(),
-        _ => String::new(),
-    };
+    out.nick = join_designers(&a.nick, &b.nick);
     out
+}
+
+/// The names in a nick: a list with commas (with "and" as fleece joined them
+/// before; no designer of the genebank's has either in the name).
+pub fn designers(nick: &str) -> impl Iterator<Item = &str> {
+    nick.split(", ").flat_map(|n| n.split(" and ")).map(str::trim).filter(|n| !n.is_empty())
+}
+
+/// The designers of both, each once, in order.
+fn join_designers(a: &str, b: &str) -> String {
+    let mut all: Vec<&str> = Vec::new();
+    for n in designers(a).chain(designers(b)) {
+        if !all.contains(&n) {
+            all.push(n);
+        }
+    }
+    all.join(", ")
+}
+
+/// A nick as it is drawn: all of up to four names, else the first three "and
+/// N more" (the whole list is in a video's metadata and in the flame).
+pub fn few_designers(nick: &str) -> String {
+    let once = join_designers(nick, "");
+    let all: Vec<&str> = designers(&once).collect();
+    match all.len() {
+        0 => String::new(),
+        1 => all[0].to_string(),
+        n @ 2..=4 => format!("{} and {}", all[..n - 1].join(", "), all[n - 1]),
+        n => format!("{} and {} more", all[..3].join(", "), n - 3),
+    }
 }
 
 fn short(n: &str) -> String {
@@ -858,5 +883,40 @@ mod flock_tests {
         f.join(l.clone());
         f.join(l);
         assert_eq!(f.sheep.len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn designers_are_a_list_without_repeats() {
+        assert_eq!(join_designers("Ann", ""), "Ann");
+        assert_eq!(join_designers("", ""), "");
+        let ab = join_designers("Ann", "Bo");
+        assert_eq!(ab, "Ann, Bo");
+        assert_eq!(join_designers(&ab, "Ann"), "Ann, Bo");
+        // as they were joined before
+        assert_eq!(join_designers("brood and Exper", "Exper and brood and Cy"), "brood, Exper, Cy");
+        // generations of crossing do not make it grow
+        let mut r = Rng::new(3);
+        let mut a = Genome::random(1);
+        let mut b = Genome::random(2);
+        (a.nick, b.nick) = ("Ann".into(), "Bo".into());
+        for _ in 0..30 {
+            let c = cross(&a, &b, &mut r);
+            (a, b) = (b, c);
+        }
+        assert!(b.nick == "Ann, Bo" || b.nick == "Bo, Ann", "{}", b.nick);
+    }
+
+    #[test]
+    fn a_long_credit_is_drawn_short() {
+        assert_eq!(few_designers(""), "");
+        assert_eq!(few_designers("Ann"), "Ann");
+        assert_eq!(few_designers("Ann and Bo and Ann"), "Ann and Bo");
+        assert_eq!(few_designers("Ann, Bo, Cy, Di"), "Ann, Bo, Cy and Di");
+        assert_eq!(few_designers("Ann, Bo, Cy, Di, Ed, Flo"), "Ann, Bo, Cy and 3 more");
     }
 }
