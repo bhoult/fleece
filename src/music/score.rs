@@ -358,13 +358,20 @@ impl Keeper {
     }
 }
 
+/// The composer alone for `secs` (tests): every bar as played and, at each,
+/// what was forecast from there.
+#[cfg(test)]
+pub fn composed(id: usize, seed: u64, secs: f64) -> (Vec<ScoreBar>, Vec<Vec<ScoreBar>>) {
+    let (bars, told, _) = tests::run(id, seed, secs);
+    (bars, told)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The composer alone for `secs`: every bar as played, and at each what
-    /// was forecast from there.
-    fn run(id: usize, seed: u64, secs: f64) -> (Vec<ScoreBar>, Vec<Vec<ScoreBar>>, Vec<(u64, Ev)>) {
+    /// `composed`, and the events.
+    pub fn run(id: usize, seed: u64, secs: f64) -> (Vec<ScoreBar>, Vec<Vec<ScoreBar>>, Vec<(u64, Ev)>) {
         let mut e = Engine::new(id, seed);
         let (mut bars, mut told, mut all) = (Vec::new(), Vec::new(), Vec::new());
         while e.pos < secs * SR as f64 {
@@ -438,6 +445,9 @@ mod tests {
         let mut out = Vec::new();
         assert!(!sheet.read(&mut out));
         let mut told: Vec<ScoreBar> = Vec::new();
+        // a recording's tap begun on the way: heard by the same clock
+        let tap = Tap::new();
+        tap.ring.get_or_init(|| (0..TAP_LEN).map(|_| AtomicU32::new(0)).collect());
         for k in 0..700u64 {
             match k {
                 200 => mix.skip += 1,
@@ -449,6 +459,10 @@ mod tests {
             mix.render(&mut buf);
             scribe.note(&mix, 4096, t, &sheet);
             keeper.note(&mix, 4096);
+            if k == 300 {
+                tap.asked.store(1, Ordering::Release);
+            }
+            tap.put(&buf, tap.born + Duration::from_secs_f64(t));
             let zero = sheet.zero.load(Ordering::Relaxed) as f64 * 1e-9;
             if k > 60 {
                 assert!((zero - (1.0 - 2.0 * 4096.0 / SR as f64)).abs() < 0.01, "buffer {k}: {zero}");
@@ -459,6 +473,10 @@ mod tests {
             told.extend(out.iter().filter(|b| b.at > (k + 1) as f64 * 4096.0 / SR as f64).take(1));
         }
         assert_eq!(mix.switches, 2);
+        // (the tap's first sample is the maker's 300 * 4096th)
+        let by_tap = tap.at.load(Ordering::Relaxed) as f64 * 1e-9 - 300.0 * 4096.0 / SR as f64;
+        let zero = sheet.zero.load(Ordering::Relaxed) as f64 * 1e-9;
+        assert!(tap.begun() && (by_tap - zero).abs() < 0.01, "{by_tap} {zero}");
         assert!(keeper.bars.iter().filter(|b| b.key().1 == 0 && b.bar == 0).count() >= 3);
         // the last word on each bar before it began is where it began
         for b in &keeper.bars[1..] {

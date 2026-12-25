@@ -108,12 +108,15 @@ fn polar(c: &Affine) -> ([f32; 2], [f32; 2]) {
 }
 
 /// flam3's log interpolation of one affine between `a` (weight 1 - t) and `b`.
-/// `wind`: the asymmetric reference angle per column (establish_asymmetric_refangles).
-fn interp_affine(a: &Affine, b: &Affine, t: f32, wind: [Option<f32>; 2]) -> Affine {
+/// `wind`: the asymmetric reference angle per column (establish_asymmetric_refangles),
+/// or both angles (`spun`).
+fn interp_affine(a: &Affine, b: &Affine, t: f32, wind: [Wind; 2]) -> Affine {
     let (mut aa, am) = polar(a);
     let (mut ba, bm) = polar(b);
     for col in 0..2 {
-        if let Some(w) = wind[col] {
+        if let Wind::Angles(x, y) = wind[col] {
+            (aa[col], ba[col]) = (x, y);
+        } else if let Wind::Ref(w) = wind[col] {
             let refang = w - 2.0 * PI;
             for v in [&mut aa[col], &mut ba[col]] {
                 while *v < refang {
@@ -143,12 +146,54 @@ fn interp_affine(a: &Affine, b: &Affine, t: f32, wind: [Option<f32>; 2]) -> Affi
     out
 }
 
+/// How a column's angle goes from one side's to the other's.
+#[derive(Clone, Copy, PartialEq)]
+enum Wind {
+    /// the short way
+    Short,
+    /// both within 2 pi below this
+    Ref(f32),
+    /// these two
+    Angles(f32, f32),
+}
+
+/// An edge that begins anywhere in the turn: the aligned pair as they are
+/// without motion elements, the angle it began at and how far it has turned
+/// since (radians, never wrapped).
+pub struct Spin<'a> {
+    pub a: &'a Genome,
+    pub b: &'a Genome,
+    pub start: f32,
+    pub turned: f32,
+}
+
+/// `winds` for such an edge. flam3's reference is the turning side at angle 0,
+/// where its edges begin; begun elsewhere, the turning side would pass it
+/// midway and the blend jump by a turn. Here the reference is where the edge
+/// began and the turning side's angle runs on from it. `a`, `b`: the pair now
+/// (moved); `a0`, `b0`: without motion elements, which settle the branch.
+fn spun(a: &Xform, b: &Xform, a0: &Xform, b0: &Xform, start: f32, turned: f32) -> [Wind; 2] {
+    if a.animate == b.animate {
+        return [Wind::Short; 2];
+    }
+    // `x` near `to`, a multiple of 2 pi added
+    let near = |x: f32, to: f32| x + ((to - x) / (2.0 * PI)).round() * 2.0 * PI;
+    let ([a1, b1], [a2, b2]) = ([a0, b0].map(|x| polar(&x.c).0), [a, b].map(|x| polar(&x.c).0));
+    std::array::from_fn(|col| {
+        let (turning, still) = if a.animate { ((a1[col], a2[col]), (b1[col], b2[col])) } else { ((b1[col], b2[col]), (a1[col], a2[col])) };
+        let from = turning.0 + start;
+        let still0 = from + (still.0 - from).rem_euclid(2.0 * PI);
+        let (x, y) = (near(turning.1, turning.0) + start + turned, near(still.1, still0));
+        if a.animate { Wind::Angles(x, y) } else { Wind::Angles(y, x) }
+    })
+}
+
 /// The wind angles of an aligned pair: when exactly one side doesn't turn
 /// (a symmetry xform), both are kept within the turning side's angle + 2 pi.
-fn winds(a: &Xform, b: &Xform) -> [Option<f32>; 2] {
+fn winds(a: &Xform, b: &Xform) -> [Wind; 2] {
     let (aa, _) = polar(&a.c);
     let (mut ba, _) = polar(&b.c);
-    let mut w = [None; 2];
+    let mut w = [Wind::Short; 2];
     for col in 0..2 {
         let d = ba[col] - aa[col];
         if d > PI + EPS {
@@ -158,9 +203,9 @@ fn winds(a: &Xform, b: &Xform) -> [Option<f32>; 2] {
         }
         let (s0, s1) = (!a.animate, !b.animate);
         if s1 && !s0 {
-            w[col] = Some(aa[col] + 2.0 * PI);
+            w[col] = Wind::Ref(aa[col] + 2.0 * PI);
         } else if s0 && !s1 {
-            w[col] = Some(ba[col] + 2.0 * PI);
+            w[col] = Wind::Ref(ba[col] + 2.0 * PI);
         }
     }
     w
@@ -171,7 +216,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 /// The xform between aligned `a` and `b`; the affines are given already turned.
-fn interp_xform(a: &Xform, b: &Xform, ac: &Affine, bc: &Affine, t: f32, wind: [Option<f32>; 2]) -> Xform {
+fn interp_xform(a: &Xform, b: &Xform, ac: &Affine, bc: &Affine, t: f32, wind: [Wind; 2]) -> Xform {
     let mut x = Xform::new();
     x.weight = lerp(a.weight, b.weight, t).max(0.0);
     x.color = lerp(a.color, b.color, t).clamp(0.0, 1.0);
@@ -182,7 +227,7 @@ fn interp_xform(a: &Xform, b: &Xform, ac: &Affine, bc: &Affine, t: f32, wind: [O
     x.post = if a.post == IDENTITY && b.post == IDENTITY {
         IDENTITY
     } else {
-        interp_affine(&a.post, &b.post, t, [None; 2])
+        interp_affine(&a.post, &b.post, t, [Wind::Short; 2])
     };
     // the union of the variations; a side without one has weight 0 and the
     // other side's parameters
@@ -233,6 +278,11 @@ pub fn interp_palette(a: &[[f32; 3]], b: &[[f32; 3]], t: f32) -> Vec<[f32; 3]> {
 /// sheep_edge: `a` and `b` (aligned) both turned by `angle`, blended at `t`
 /// (already eased). The result is flattened with angle 0.
 pub fn edge(a: &Genome, b: &Genome, angle: f32, t: f32) -> Genome {
+    edge_from(a, b, angle, t, None)
+}
+
+/// `edge`, begun at any angle (`spin`), or as flam3 has it at 0.
+pub fn edge_from(a: &Genome, b: &Genome, angle: f32, t: f32, spin: Option<&Spin>) -> Genome {
     let (s, c) = angle.sin_cos();
     let turn = |x: &Xform| if x.animate { crate::genome::rotate_linear(&x.c, s, c) } else { x.c };
     let mut g = a.clone();
@@ -240,14 +290,21 @@ pub fn edge(a: &Genome, b: &Genome, angle: f32, t: f32) -> Genome {
         .xforms
         .iter()
         .zip(b.xforms.iter())
-        .map(|(xa, xb)| interp_xform(xa, xb, &turn(xa), &turn(xb), t, winds(xa, xb)))
+        .enumerate()
+        .map(|(k, (xa, xb))| {
+            let wind = match spin {
+                Some(s) => spun(xa, xb, &s.a.xforms[k], &s.b.xforms[k], s.start, s.turned),
+                None => winds(xa, xb),
+            };
+            interp_xform(xa, xb, &turn(xa), &turn(xb), t, wind)
+        })
         .collect();
     for x in g.xforms.iter_mut() {
         // already turned
         x.animate = false;
     }
     g.fin = match (&a.fin, &b.fin) {
-        (Some(fa), Some(fb)) => Some(interp_xform(fa, fb, &fa.c, &fb.c, t, [None; 2])),
+        (Some(fa), Some(fb)) => Some(interp_xform(fa, fb, &fa.c, &fb.c, t, [Wind::Short; 2])),
         _ => None,
     };
     g.palette = interp_palette(&a.palette, &b.palette, t);

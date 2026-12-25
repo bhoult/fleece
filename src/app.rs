@@ -2,14 +2,15 @@
 //! the frame loop that keeps the GPU's iteration budget filling the frame,
 //! the HUD and the keys.
 
+use crate::conduct::Accents;
 use crate::gpu::{self, Gpu};
 use crate::hud::{self, Icon, Item, Line};
+use crate::music::score::ScoreBar;
 use crate::render::{Renderer, Stats};
 use crate::sample::Sample;
 use crate::sdl::{self, Window};
 use crate::show::{self, Look, Show};
 use crate::{Opts, png, tone_of};
-use crate::music::score::ScoreBar;
 use std::time::{Duration, Instant};
 
 /// Time samples per frame (motion blur) and the shutter in Electric Sheep frames.
@@ -252,6 +253,8 @@ pub struct App {
     /// from now as heard
     track_score: Vec<ScoreBar>,
     score: Vec<ScoreBar>,
+    accents: Accents,
+    conduct_log: bool,
     /// music fleece makes and plays (N), its seed, and the secondary genre
     /// (J) drumming for the primary one
     music: Option<crate::music::Player>,
@@ -397,6 +400,8 @@ impl App {
             track_t: 0.0,
             track_score: Vec::new(),
             score: Vec::new(),
+            accents: Accents::new(),
+            conduct_log: std::env::var_os("FLEECE_CONDUCT_LOG").is_some(),
             music: None,
             music_seed: o.seed as u64,
             music_with: None,
@@ -407,25 +412,35 @@ impl App {
     /// CPU on it, finish (tone-map) the previous one. Fixed `dispatches`
     /// overrides the adaptive budget (video).
     pub fn frame(&mut self, dt: f64, fixed: Option<u32>) -> Option<Stats> {
-        let audio = self.audio_levels();
+        let mut audio = self.audio_levels();
         // a recording takes the sound from when audio or music is on (music
         // whose instruments are still loading: from when it begins, or the
         // recording would settle on what the speakers play)
         let sound = (self.fx.audio > 0 || self.music.is_some()) && self.music_pending.is_none() && self.track.is_none();
         self.record_sound(sound);
         let k = AUDIO_STRENGTH[self.fx.audio as usize % 4];
+        // the form of fleece's own music colours that (accents 0 and 1 without)
+        self.read_score(dt);
+        let accent = self.accents.next(&self.score, dt, audio[5] as f64);
+        let flash = audio[5] as f64 * k * accent.flash;
+        let lift = k * accent.lift;
+        audio[5] *= accent.push as f32;
         let [loud, _, _, _, high, beat] = audio.map(|v| v as f64 * k);
-        // loud music turns the sheep faster
-        let dt_show = if self.paused { 0.0 } else { dt * SPEEDS[self.speed] * (1.0 + 0.6 * loud) };
+        // loud music turns the sheep faster, a main section a little, a break slower
+        let dt_show = if self.paused { 0.0 } else { dt * SPEEDS[self.speed] * (1.0 + 0.6 * loud) * (1.0 + 0.08 * lift) };
         if !self.paused {
-            self.show.advance(dt_show);
+            let shown = self.show.shown;
+            self.show.advance(dt_show, dt, SPEEDS[self.speed], &self.score);
+            if self.show.shown != shown && self.conduct_log {
+                self.log_arrival();
+            }
         }
         if self.go_to.is_some_and(|i| self.show.go_to(i)) {
             self.go_to = None;
         }
         // the music runs the drift ahead when loud, and turns the hues with
         // its highs and a step on each beat (~0.03 of a turn)
-        self.drift_lead += dt_show * 3.0 * loud;
+        self.drift_lead += dt_show * 3.0 * loud * (1.0 + 0.2 * accent.lift);
         self.hue_lead += dt_show * (6.0 * high + 58.0 * beat);
         self.look = Look {
             drift: self.fx.drift,
@@ -442,8 +457,8 @@ impl App {
         let (mut glow, mut cap) = GLOW[self.fx.glow as usize % 4];
         if glow > 0.0 {
             // the glow swells with the music and flares on the beats
-            glow *= (1.0 + 0.6 * loud - 0.3 * k + 0.8 * beat) as f32;
-            cap *= (1.0 + 0.6 * beat) as f32;
+            glow *= (1.0 + 0.6 * loud - 0.3 * k + 0.8 * flash) as f32;
+            cap *= (1.0 + 0.6 * flash) as f32;
         }
         (self.r.gpu.glow, self.r.gpu.glow_cap) = (glow, cap);
         let n = if self.blur { BLUR_SAMPLES } else { 1 };
@@ -458,7 +473,7 @@ impl App {
         // of what it steers): louder is brighter, each beat a flash; the
         // picture moves as exposure^(1 / gamma), hence the gamma
         let g = mid.gamma.max(1.0) as f64;
-        let ev = g * (0.25 * (loud - 0.5 * k) + 0.25 * beat);
+        let ev = g * (0.25 * (loud - 0.5 * k) + 0.25 * flash + 0.05 * lift);
         self.audio_ev = [ev, self.audio_ev[0]];
         let levels = if self.fx.levels { self.exposure } else { 0.0 };
         tone.exposure = (levels + self.audio_ev[0]).exp() as f32;
@@ -579,6 +594,37 @@ impl App {
             }
         };
         [l.rms, l.bands[0], l.bands[1], l.bands[2], l.bands[3], l.beat]
+    }
+
+    /// The score of fleece's own music around now, while the show follows it
+    /// (else empty: other music has none): as heard when the picture made now
+    /// is seen, a frame and some later, or at this point of a video.
+    fn read_score(&mut self, dt: f64) {
+        self.score.clear();
+        if self.fx.audio == 0 {
+            return;
+        }
+        if self.track.is_some() {
+            // (the bar playing and what a slow show looks ahead for)
+            let t = self.track_t;
+            let from = self.track_score.partition_point(|b| b.at <= t).saturating_sub(4);
+            self.score.extend(self.track_score[from..].iter().take(128).map(|b| ScoreBar { at: b.at - t, ..*b }));
+        } else if let Some(m) = &self.music
+            && m.score(&mut self.score)
+        {
+            let lead = (1.5 * dt).min(0.1);
+            self.score.iter_mut().for_each(|b| b.at -= lead);
+        }
+    }
+
+    /// FLEECE_CONDUCT_LOG: each sheep's arrival against the score.
+    fn log_arrival(&self) {
+        let (aimed, stayed) = self.show.arrival();
+        let near = self.score.iter().filter(|b| b.grade > 0).min_by(|a, b| a.at.abs().total_cmp(&b.at.abs()));
+        let what = near.map_or("no phrase near".into(), |b| {
+            format!("{:+.0} ms from bar {} of section {} (kind {}, grade {})", -1000.0 * b.at, b.bar, b.sec, b.kind, b.grade)
+        });
+        eprintln!("conduct: sheep {} arrived{}, the last stayed {stayed:.1} s, {what}", self.show.cur.id, if aimed { " timed" } else { "" });
     }
 
     /// Keeps the GPU's work on a frame at `budget` of the display's frame
