@@ -1594,7 +1594,7 @@ impl App {
             MORE => {
                 self.more = !self.more || self.pick.is_some() || !self.hud || self.fades[BAR] < 0.5;
                 (self.hud, self.pick) = (true, None);
-                self.ui_until = Instant::now() + Duration::from_secs(8);
+                self.ui_until = Instant::now() + Duration::from_secs_f32(if self.more { 8.0 } else { STAY });
             }
             'n' => self.cycle_music(false),
             'j' => self.cycle_secondary(false),
