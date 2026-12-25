@@ -337,10 +337,15 @@ pub fn write_flock(path: &str, sheep: &[(Genome, i32)]) -> std::io::Result<()> {
         s.push_str(&x);
     }
     s.push_str("</flames>\n");
+    replace(path, &s)
+}
+
+/// Writes a file whole or not at all (a full disk leaves the old one).
+pub fn replace(path: &str, text: &str) -> std::io::Result<()> {
     if let Some(dir) = std::path::Path::new(path).parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = format!("{path}.new");
-    std::fs::write(&tmp, s)?;
+    std::fs::write(&tmp, text)?;
     std::fs::rename(tmp, path)
 }

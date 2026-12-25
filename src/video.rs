@@ -5,6 +5,29 @@
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
+
+trait EndsWithUs {
+    fn ends_with_us(&mut self) -> &mut Self;
+}
+
+impl EndsWithUs for Command {
+    /// The child is stopped should fleece die without stopping it (it writes
+    /// to a file, so it would run on until the disk is full).
+    fn ends_with_us(&mut self) -> &mut Command {
+        unsafe extern "C" {
+            fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+        }
+        const PR_SET_PDEATHSIG: std::ffi::c_int = 1;
+        const SIGTERM: std::ffi::c_ulong = 15;
+        // (between fork and exec: one system call, which is allowed there)
+        unsafe {
+            self.pre_exec(|| {
+                prctl(PR_SET_PDEATHSIG, SIGTERM);
+                Ok(())
+            })
+        }
+    }
+}
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -401,6 +424,7 @@ impl Recorder {
                     .stdin(Stdio::null())
                     .stdout(file)
                     .stderr(Stdio::null())
+                    .ends_with_us()
                     .spawn()
                     .map_err(|e| {
                         let _ = std::fs::remove_file(&path);
@@ -410,6 +434,13 @@ impl Recorder {
         };
         self.sound = Some(Sound { from, path, rate: own.unwrap_or(SOUND_RATE), frame: self.frames, t0: Instant::now() });
         Ok(())
+    }
+
+    /// How much of the show each of the display's frames is, in a recording
+    /// without sound (seconds): the file's own rate, whatever the display's
+    /// is by now.
+    pub fn frame_time(&self) -> f64 {
+        1.0 / (self.fps * self.every as f64)
     }
 
     /// Whether the sound is fleece's own music (which `own_sound` takes).

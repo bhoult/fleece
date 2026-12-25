@@ -106,7 +106,8 @@ pub struct Status {
 
 impl Show {
     /// `saved`: the flock from last time (sheep and ratings); `play`: flames
-    /// to show first, in order (they join the flock rated 1).
+    /// to show first, in order (they join the flock rated 1, without
+    /// pushing a liked sheep out of it).
     pub fn new(seed: u32, saved: Vec<(Genome, i32)>, play: Vec<Genome>, genebank: (Vec<Genome>, Vec<f32>)) -> Show {
         let mut flock = Flock::new(seed);
         (flock.genebank, flock.bank_weight) = genebank;
@@ -123,7 +124,7 @@ impl Show {
             .map(|g| {
                 let id = flock.next_id();
                 let s = Sheep::new(g, 1, id);
-                flock.add(s.clone());
+                flock.join(s.clone());
                 s
             })
             .collect();
@@ -340,13 +341,16 @@ impl Show {
         };
         s.rating += v;
         let id = s.id;
+        for h in self.history.iter_mut().filter(|h| h.id == id) {
+            h.rating = s.rating;
+        }
         // the taste learns from the vote (sheep from the flock file get measured now)
         let mut f = self.flock.lock().unwrap();
         if s.taste.is_none() {
             let seed = f.seed();
             s.measure(&f.taste, seed);
         }
-        f.vote(id, v, s.taste.map(|t| t.0));
+        f.vote(s, v);
         drop(f);
         if v < 0 {
             if matches!(self.phase, Phase::Edge { .. }) {

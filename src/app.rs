@@ -70,6 +70,7 @@ struct Settings {
     use_cpu: bool,
     fixed: Option<(u32, u32)>,
     auto_size: bool,
+    lines: u32,
     scale: f32,
     rw: u32,
     rh: u32,
@@ -204,6 +205,15 @@ pub struct App {
     /// (it stays as it is while a recording runs)
     auto_size: bool,
     refit: bool,
+    /// a picture so many lines tall in the window's shape (1, 2, 4; 0: `scale`)
+    lines: u32,
+    /// --fresh: nothing saved but the flock (last time's kept beside it)
+    fresh: bool,
+    put_aside: bool,
+    /// what the look was when the picture was last drawn, and whether a paused
+    /// picture starts over with the next frame (its look changed)
+    drawn_look: [u8; 7],
+    start_over: bool,
     /// samples per pixel every frame (--quality), else as many as 30 fps allows
     target_q: Option<f32>,
     rw: u32,
@@ -273,7 +283,7 @@ impl App {
         });
         let (dw, dh) = if headless { (o.w, o.h) } else { win.drawable_size() };
         let auto = o.auto_size && !headless;
-        let fixed = if auto && !o.fx.classic() && (o.load_level as usize) < LOADS.len() - 1 { Some(auto_size(dw, dh)) } else { o.render };
+        let fixed = if auto && !o.classic && !o.fx.classic() && (o.load_level as usize) < LOADS.len() - 1 { Some(auto_size(dw, dh)) } else { o.render };
         let (rw, rh) = fixed.unwrap_or_else(|| render_size(dw, dh, o.scale));
         let mut gpu = Gpu::new(g, rw, rh).unwrap_or_else(|e| {
             eprintln!("fleece: shader: {e}");
@@ -371,6 +381,11 @@ impl App {
             fixed,
             auto_size: auto,
             refit: false,
+            lines: 0,
+            fresh: o.fresh,
+            put_aside: false,
+            drawn_look: [0; 7],
+            start_over: false,
             target_q: o.live_quality,
             rw,
             rh,
@@ -408,7 +423,9 @@ impl App {
     /// CPU on it, finish (tone-map) the previous one. Fixed `dispatches`
     /// overrides the adaptive budget (video).
     pub fn frame(&mut self, dt: f64, fixed: Option<u32>) -> Option<Stats> {
-        let audio = self.audio_levels();
+        let heard = self.audio_levels();
+        // (a paused picture holds still while it refines)
+        let audio = if self.paused { self.look.audio } else { heard };
         // a recording takes the sound from when audio or music is on (music
         // whose instruments are still loading: from when it begins, or the
         // recording would settle on what the speakers play)
@@ -447,6 +464,16 @@ impl App {
             cap *= (1.0 + 0.6 * beat) as f32;
         }
         (self.r.gpu.glow, self.r.gpu.glow_cap) = (glow, cap);
+        // paused, the picture gathers all it is given: with another look it
+        // starts over, once the frame of the old one under way is in
+        let keep = self.paused && !self.start_over;
+        if std::mem::take(&mut self.start_over) {
+            self.r.decay = 0.0;
+        }
+        let f = &self.fx;
+        let look = [f.tilt, f.audio, f.drift as u8, f.hue as u8, f.wobble as u8, self.blur as u8, self.in_classic as u8];
+        self.start_over = self.paused && look != self.drawn_look;
+        self.drawn_look = look;
         let n = if self.blur { BLUR_SAMPLES } else { 1 };
         let shutter = SHUTTER_FRAMES / show::ES_FPS;
         let t_build = Instant::now();
@@ -482,7 +509,7 @@ impl App {
             .map(|d| d as f32)
             .or(self.target_q.map(|q| ((q * self.rw as f32 * self.rh as f32) / per_round).ceil().clamp(1.0, 4096.0)))
             .unwrap_or(self.dispatches);
-        let st = self.r.step(&self.samples, tone, ppu * ppu, d, self.paused, false);
+        let st = self.r.step(&self.samples, tone, ppu * ppu, d, keep, false);
         if fixed.is_none() && self.target_q.is_none() {
             self.adapt();
         }
@@ -501,6 +528,10 @@ impl App {
         // the window changed during a recording: the picture's size follows now
         if self.refit && self.rec.is_none() {
             self.fit();
+        }
+        // (moved to another display, perhaps)
+        if !self.headless && self.frame.is_multiple_of(64) {
+            self.see_display();
         }
         // music waiting for the recorded instruments: begun once they are in,
         // or after 3 s with the synthesiser (and they from the next piece)
@@ -1166,23 +1197,36 @@ impl App {
 
     /// Matches the render size to the window (unless it is fixed).
     fn fit(&mut self) {
+        // what the optimizer was trying was for the window as it was
+        let optimizing = self.settle();
         let (dw, dh) = self.win.drawable_size();
         if !self.win.is_fullscreen() && !self.win.is_maximized() {
             self.window = self.win.window_size();
         }
+        // a video keeps one frame size: the picture's waits for its end
+        self.refit = self.auto_size && self.rec.is_some();
         if self.auto_size {
-            // a video keeps one frame size: the picture's waits for its end
-            self.refit = self.rec.is_some();
             if self.refit {
                 self.fixed = Some((self.rw, self.rh));
             } else {
-                let small = self.fx.classic() || self.load as usize == LOADS.len() - 1;
+                let small = self.in_classic || self.fx.classic() || self.load as usize == LOADS.len() - 1;
                 self.fixed = Some(if small { crate::ES_SIZE } else { auto_size(dw, dh) });
             }
+        }
+        if self.lines > 0 {
+            self.scale = self.lines as f32 / dh.max(1) as f32;
         }
         let (rw, rh) = self.fixed.unwrap_or_else(|| render_size(dw, dh, self.scale));
         self.set_render(rw, rh);
         self.hud_dirty = true;
+        self.see_display();
+        if optimizing {
+            self.optimize();
+        }
+    }
+
+    /// The frame time of the display the window is on.
+    fn see_display(&mut self) {
         if let Some(hz) = self.win.refresh_hz() {
             self.period = 1.0 / hz;
         }
@@ -1204,6 +1248,7 @@ impl App {
     pub fn render_lines(&mut self, lines: u32) {
         self.fixed = None;
         self.auto_size = false;
+        self.lines = lines;
         let (dw, dh) = if self.headless { (self.rw, self.rh) } else { self.win.drawable_size() };
         self.scale = lines as f32 / dh.max(1) as f32;
         let (rw, rh) = render_size(dw, dh, self.scale);
@@ -1223,6 +1268,8 @@ impl App {
         if let Err(e) = try_histogram(&mut self.r.gpu, rw, rh, self.supersample) {
             eprintln!("fleece: {e}");
             self.stop_recording();
+            self.save_flock();
+            self.save_settings();
             self.finished(true);
             std::process::exit(1)
         }
@@ -1244,13 +1291,24 @@ impl App {
 
     /// Z: starts the optimizer (or stops it).
     fn optimize(&mut self) {
-        if self.opt.take().is_some() {
+        if self.settle() {
             self.opt_note = Some(("Optimizing stopped".into(), Instant::now()));
             return;
         }
         let before = self.settings();
         self.opt = Some(Optimize { step: None, before, fps_before: 0.0, frame0: self.frame, t0: Instant::now(), kept: Vec::new() });
         self.opt_note = None;
+    }
+
+    /// Stops the optimizer, what it was trying undone (what it has kept
+    /// stays): before anything else changes the settings it works on. True
+    /// if it was at work.
+    fn settle(&mut self) -> bool {
+        let Some(o) = self.opt.take() else { return false };
+        if o.step.is_some() {
+            self.restore(o.before);
+        }
+        true
     }
 
     /// The optimizer's frame rate goal: the display's (a little under, as
@@ -1266,6 +1324,7 @@ impl App {
             use_cpu: self.r.use_cpu,
             fixed: self.fixed,
             auto_size: self.auto_size,
+            lines: self.lines,
             scale: self.scale,
             rw: self.rw,
             rh: self.rh,
@@ -1276,7 +1335,7 @@ impl App {
         self.budget = s.budget;
         self.r.use_cpu = s.use_cpu;
         if (s.supersample, s.rw, s.rh) != (self.supersample, self.rw, self.rh) {
-            (self.fixed, self.auto_size, self.scale, self.supersample) = (s.fixed, s.auto_size, s.scale, s.supersample);
+            (self.fixed, self.auto_size, self.lines, self.scale, self.supersample) = (s.fixed, s.auto_size, s.lines, s.scale, s.supersample);
             // (a recording begun while the optimizer tried another size)
             if (s.rw, s.rh) != (self.rw, self.rh) {
                 self.stop_recording();
@@ -1483,11 +1542,7 @@ impl App {
     /// How much of the machine to take (an index of LOADS).
     fn set_load(&mut self, load: u8) {
         // what the optimizer was trying no longer holds
-        if let Some(o) = self.opt.take()
-            && o.step.is_some()
-        {
-            self.restore(o.before);
-        }
+        self.settle();
         let light = LOADS.len() as u8 - 1;
         if load == light && self.load != light && self.r.use_gpu {
             self.cpu_before = self.r.use_cpu;
@@ -1508,6 +1563,10 @@ impl App {
     fn act(&mut self, c: char) -> bool {
         let next = |v: u8, n: u8| (v + 1) % n;
         self.hud_dirty = true;
+        // settings chosen by hand, or a recording begun: not in the middle of a trial
+        if "e124xcgr".contains(c) && self.settle() && c == 'r' {
+            self.auto_optimize = Some(Instant::now() + Duration::from_secs(1));
+        }
         match c {
             'q' => return false,
             ' ' | '>' => self.show.skip(),
@@ -1725,12 +1784,18 @@ impl App {
     /// display frame while recording without sound (so the video has every
     /// frame; with sound it keeps to the clock, as the sound does).
     pub fn step_time(&self, wall: f64) -> f64 {
-        if self.rec.as_ref().is_some_and(|r| !r.has_sound()) { self.period } else { wall }
+        match &self.rec {
+            Some(r) if !r.has_sound() => r.frame_time(),
+            _ => wall,
+        }
     }
 
     /// The settings, for next time (main.rs reads them as arguments). Music
     /// and listening to the speakers always start off.
     fn save_settings(&self) {
+        if self.headless || self.fresh {
+            return;
+        }
         let on = |b: bool| if b { "on" } else { "off" };
         // in classic, v2's set as V would bring it back
         let f = if self.in_classic { &self.fx_saved } else { &self.fx };
@@ -1750,15 +1815,30 @@ impl App {
             self.window.0,
             self.window.1,
         );
-        if let Err(e) = std::fs::write(crate::settings_path(), text) {
+        if let Err(e) = crate::flam3::replace(&crate::settings_path(), &text) {
             eprintln!("fleece: could not save the settings: {e}");
         }
     }
 
     /// The flock and its ratings, for next time (the window only).
-    pub fn save_flock(&self) {
+    pub fn save_flock(&mut self) {
         if self.headless {
             return;
+        }
+        // --fresh starts over: last time's flock and taste are put aside, once
+        if self.fresh && !std::mem::replace(&mut self.put_aside, true) {
+            for f in [crate::flock_path(), crate::taste_path()] {
+                let (base, ext) = f.rsplit_once('.').unwrap_or((&f, ""));
+                let (dir, name) = base.rsplit_once('/').unwrap_or((".", base));
+                if std::fs::metadata(&f).is_ok() {
+                    let to = crate::video::dated(dir, &format!("{name}-before-fresh"), ext);
+                    if let Err(e) = std::fs::rename(&f, &to) {
+                        eprintln!("fleece: {f}: {e}");
+                    } else {
+                        println!("the last flock kept: {to}");
+                    }
+                }
+            }
         }
         let (snap, taste) = {
             let f = self.show.flock.lock().unwrap();
@@ -1976,9 +2056,7 @@ pub fn window(o: &Opts) {
     app.music = None;
     app.r.idle();
     app.save_flock();
-    if !o.fresh {
-        app.save_settings();
-    }
+    app.save_settings();
     // the window gone at once, the recording finished behind it
     app.stop_recording();
     app.win.hide();
@@ -2132,12 +2210,18 @@ pub fn video(o: &Opts) {
             }
             Err(e) => {
                 eprintln!("fleece: {e}");
+                if let Some(f) = &made {
+                    let _ = std::fs::remove_file(f);
+                }
                 std::process::exit(1)
             }
         }
     }
     let mut sink = crate::video::Sink::open(&o.out, app.rw, app.rh, o.fps, o.crf, "slow", false, soundtrack.as_deref(), afilter.as_deref()).unwrap_or_else(|e| {
         eprintln!("fleece: {e}");
+        if let Some(f) = &made {
+            let _ = std::fs::remove_file(f);
+        }
         std::process::exit(1)
     });
     eprintln!(

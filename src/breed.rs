@@ -783,18 +783,33 @@ impl Flock {
         }
     }
 
+    /// A flame from a file joins, unless it is in the flock already or only
+    /// liked sheep could make room for it (liking it brings it in).
+    pub fn join(&mut self, s: Sheep) {
+        let xml = |g: &Genome| g.to_flam3(1280, 720);
+        let new = xml(&s.genome);
+        let room = self.sheep.len() < FLOCK_MAX || self.sheep.iter().any(|x| x.rating < 1);
+        if room && !self.sheep.iter().any(|x| xml(&x.genome) == new) {
+            self.add(s);
+        }
+    }
+
     /// The flock as (genome, rating) for the flock file.
     pub fn snapshot(&self) -> Vec<(Genome, i32)> {
         self.sheep.iter().map(|s| (s.genome.clone(), s.rating)).collect()
     }
 
-    /// A vote for sheep `id`; `measures` are its taste measures, which the
-    /// taste learns from.
-    pub fn vote(&mut self, id: u32, v: i32, measures: Option<[f32; taste::NF]>) {
+    /// A vote for sheep `voted` (its rating already counts it), which the
+    /// taste learns from. One no longer in the flock (it is small, and sheep
+    /// die unseen in it) comes back when it is liked.
+    pub fn vote(&mut self, voted: &Sheep, v: i32) {
+        let id = voted.id;
         if let Some(s) = self.sheep.iter_mut().find(|s| s.id == id) {
             s.rating += v;
+        } else if v > 0 && voted.rating > 0 {
+            self.add(voted.clone());
         }
-        if let Some(f) = measures {
+        if let Some((f, _)) = voted.taste {
             self.taste.learn(&f, v);
         }
         if v < 0 {
@@ -803,3 +818,45 @@ impl Flock {
     }
 }
 
+
+#[cfg(test)]
+mod flock_tests {
+    use super::*;
+
+    #[test]
+    fn a_full_flock_takes_a_liked_sheep_and_keeps_its_own() {
+        let mut f = Flock::new(1);
+        let mut sheep = |f: &mut Flock, rating| {
+            let id = f.next_id();
+            Sheep::new(Genome::random(id), rating, id)
+        };
+        for _ in 0..FLOCK_MAX {
+            let s = sheep(&mut f, 1);
+            f.add(s);
+        }
+        // one bred since: no room for it until it is liked
+        let mut s = sheep(&mut f, 0);
+        f.add(s.clone());
+        assert!(f.sheep.iter().all(|x| x.id != s.id));
+        s.rating += 1;
+        f.vote(&s, 1);
+        assert_eq!(f.sheep.len(), FLOCK_MAX);
+        assert!(f.sheep.iter().any(|x| x.id == s.id && x.rating == 1));
+        // a second like counts on the one in the flock
+        s.rating += 1;
+        f.vote(&s, 1);
+        assert!(f.sheep.iter().any(|x| x.id == s.id && x.rating == 2));
+        // flames from a file push no liked sheep out, and none comes twice
+        let before: Vec<u32> = f.sheep.iter().map(|x| x.id).collect();
+        for _ in 0..5 {
+            let l = sheep(&mut f, 1);
+            f.join(l);
+        }
+        assert_eq!(before, f.sheep.iter().map(|x| x.id).collect::<Vec<_>>());
+        f.sheep.truncate(3);
+        let l = sheep(&mut f, 1);
+        f.join(l.clone());
+        f.join(l);
+        assert_eq!(f.sheep.len(), 4);
+    }
+}

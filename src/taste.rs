@@ -185,9 +185,6 @@ impl Taste {
         for i in 0..NF {
             s.push_str(&format!("{} {} {} {}\n", NAMES[i], self.w[i], self.mean[i], self.std[i]));
         }
-        if let Some(dir) = std::path::Path::new(path).parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(path, s)
+        crate::flam3::replace(path, &s)
     }
 }
