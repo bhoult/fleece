@@ -88,10 +88,8 @@ pub struct Show {
     /// the history entry the edge is heading for (None: a new sheep)
     next_pos: Option<usize>,
     pub shown: u32,
-    /// the music's score has been there: loops and edges no longer begin at a
-    /// turn's start; then the turn the edge began at (its angles run on from
-    /// it: interp::Spin). A show never conducted plays to the bit as it did
-    conducted: bool,
+    /// the turn the edge began at, if not at the start of one, as the walk's
+    /// own do until something else moves the show on (interp::Base::spin)
     from: Option<f64>,
     /// times the morphs to fleece's own music
     conductor: Conductor,
@@ -177,7 +175,6 @@ impl Show {
             pos: 0,
             next_pos: None,
             shown: 1,
-            conducted: false,
             from: None,
             conductor: Conductor::new(),
         }
@@ -192,7 +189,6 @@ impl Show {
         self.turn = (self.turn + dt_show) % (LOOP_SECS * 1e6);
         self.conductor.tick(dt, dt_show);
         let conducted = !score.is_empty();
-        self.conducted |= conducted;
         self.seg += match self.phase {
             Phase::Edge { .. } if conducted => self.conductor.morph(score, LOOP_SECS - self.seg, dt, dt_show),
             _ => dt_show,
@@ -206,18 +202,17 @@ impl Show {
             let bred = self.mut_out.lock().unwrap().take();
             if let Some(s) = bred {
                 self.mutating = false;
-                self.begin_edge(s, None);
                 self.seg = 0.0;
+                self.begin_edge(s, None);
             }
         }
         if conducted
             && !self.mutating
             && matches!(self.phase, Phase::Loop)
             && let Some(bar) = self.conductor.due(score, speed)
-            && self.move_on()
+            && self.move_on(true)
         {
             self.conductor.set_aim(bar);
-            self.seg = 0.0;
         }
         while self.seg >= LOOP_SECS {
             self.seg -= LOOP_SECS;
@@ -228,7 +223,7 @@ impl Show {
                     // history; at its end, a new sheep (with nothing bred yet,
                     // or a mutation on its way, the loop plays again)
                     if self.loops_done >= LOOPS && !self.mutating && !conducted {
-                        self.move_on();
+                        self.move_on(false);
                     }
                 }
                 Phase::Edge { .. } => {
@@ -258,31 +253,38 @@ impl Show {
     }
 
     /// The next sheep of its own accord: the next in the history, at its end
-    /// a new one. False if none is ready.
-    fn move_on(&mut self) -> bool {
+    /// a new one; `now`: from this instant, else from the loop's end (`seg`
+    /// ago). False if none is ready.
+    fn move_on(&mut self, now: bool) -> bool {
         if self.pos + 1 < self.history.len() {
             let n = self.history[self.pos + 1].clone();
+            self.seg = if now { 0.0 } else { self.seg };
             self.begin_edge(n, Some(self.pos + 1));
             return true;
         }
-        self.start_edge()
+        self.start_edge(now)
     }
 
-    /// Starts the edge to the next bred sheep. False if none is ready.
-    fn start_edge(&mut self) -> bool {
+    /// Starts the edge to the next bred sheep (`now` as above). False if none
+    /// is ready.
+    fn start_edge(&mut self, now: bool) -> bool {
         let n = self.ready.lock().unwrap().pop_front();
         let Some(n) = n else { return false };
+        self.seg = if now { 0.0 } else { self.seg };
         self.begin_edge(n, None);
         true
     }
 
-    /// An edge to `n`: a history entry (`to`), or a new sheep (None).
+    /// An edge to `n`, begun `seg` ago: a history entry (`to`), or a new sheep (None).
     fn begin_edge(&mut self, n: Sheep, to: Option<usize>) {
         let (a, b) = interp::align(&self.cur.genome, &n.genome);
         self.phase = Phase::Edge { a: Box::new(a), b: Box::new(b) };
         self.next = Some(n);
         self.next_pos = to;
-        self.from = self.conducted.then_some(self.turn);
+        // (to the rounding of a long show's clock)
+        let from = self.turn - self.seg;
+        let phase = from / LOOP_SECS;
+        self.from = ((phase - phase.round()).abs() > 1e-6).then_some(from);
         self.conductor.left();
     }
 
@@ -305,19 +307,16 @@ impl Show {
             return true;
         }
         let to = self.pos as i64 + d as i64;
-        let started = if to < 0 {
+        if to < 0 {
             false
         } else if (to as usize) < self.history.len() {
             let n = self.history[to as usize].clone();
+            self.seg = 0.0;
             self.begin_edge(n, Some(to as usize));
             true
         } else {
-            self.start_edge()
-        };
-        if started {
-            self.seg = 0.0;
+            self.start_edge(true)
         }
-        started
     }
 
     /// The id of history entry `i`.
@@ -335,8 +334,8 @@ impl Show {
             && i != self.pos
         {
             let n = self.history[i].clone();
-            self.begin_edge(n, Some(i));
             self.seg = 0.0;
+            self.begin_edge(n, Some(i));
         }
         true
     }
@@ -419,12 +418,13 @@ impl Show {
                 let t = interp::smoother(((self.seg + off) / LOOP_SECS) as f32);
                 let spin = self.from.map(|from| {
                     let rad = |t: f64| (2.0 * std::f64::consts::PI * t / LOOP_SECS) as f32;
-                    interp::Spin { a, b, start: rad(from % LOOP_SECS), turned: rad(self.turn + off - from) }
+                    (rad(from.rem_euclid(LOOP_SECS)), rad(self.turn + off - from))
                 });
+                let base = interp::Base { a, b, spin };
                 if a.has_motion() || b.has_motion() {
-                    (interp::edge_from(&moved(a), &moved(b), angle, t, spin.as_ref()), 0.0)
+                    (interp::edge_from(&moved(a), &moved(b), angle, t, &base), 0.0)
                 } else {
-                    (interp::edge_from(a, b, angle, t, spin.as_ref()), 0.0)
+                    (interp::edge_from(a, b, angle, t, &base), 0.0)
                 }
             }
         }
@@ -538,8 +538,13 @@ fn dress(g: &mut Genome, t: f64, look: &Look) {
         // the bass and the beats push the camera in; each band swells some xforms
         g.scale *= 1.0 + 0.05 * bass + 0.07 * beat;
         let bands = [bass, look.audio[2] * k, mid, high];
-        for (i, x) in g.xforms.iter_mut().enumerate().filter(|(_, x)| x.animate) {
-            x.weight *= (1.0 + 0.6 * (bands[i % 4] - 0.4 * k)).max(0.05);
+        for (i, x) in g.xforms.iter_mut().enumerate() {
+            // (those that turn; through a morph by as much as they do, so that
+            // the balance does not step at its ends)
+            let share = x.turning.unwrap_or(x.animate as u8 as f32);
+            if share > 0.0 {
+                x.weight *= (1.0 + 0.6 * share * (bands[i % 4] - 0.4 * k)).max(0.05);
+            }
         }
         // (the brightness and the glow follow the music in app.rs, past auto-levels)
     }

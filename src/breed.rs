@@ -167,6 +167,7 @@ pub fn cross(a: &Genome, b: &Genome, r: &mut Rng) -> Genome {
         out = interp::edge(&pa, &pb, 0.0, r.f01());
         for (xf, src) in out.xforms.iter_mut().zip(pa.xforms.iter()) {
             xf.animate = src.animate;
+            xf.turning = None;
         }
         out.xforms.retain(|x| x.weight > 0.0);
         what = "blend";

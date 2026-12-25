@@ -30,6 +30,9 @@ pub struct Xform {
     pub opacity: f32,
     /// turns with the loop (symmetry xforms don't)
     pub animate: bool,
+    /// between two sheep, how much of it turns (0 to 1: a symmetry xform
+    /// becoming one that turns, or the other way; None: as `animate` says)
+    pub turning: Option<f32>,
     pub c: Affine,
     pub post: Affine,
     pub vars: Vec<VarUse>,
@@ -152,6 +155,7 @@ impl Xform {
             speed: 0.5,
             opacity: 1.0,
             animate: true,
+            turning: None,
             c: IDENTITY,
             post: IDENTITY,
             vars: vec![VarUse { id: 0, w: 1.0, p: [0.0; NP] }],
@@ -470,6 +474,7 @@ impl Genome {
             speed: 0.0,
             opacity: 1.0,
             animate: false,
+            turning: None,
             c,
             post: IDENTITY,
             vars: vec![VarUse { id: 0, w: 1.0, p: [0.0; NP] }],
