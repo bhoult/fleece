@@ -826,7 +826,7 @@ mod flock_tests {
     #[test]
     fn a_full_flock_takes_a_liked_sheep_and_keeps_its_own() {
         let mut f = Flock::new(1);
-        let mut sheep = |f: &mut Flock, rating| {
+        let sheep = |f: &mut Flock, rating| {
             let id = f.next_id();
             Sheep::new(Genome::random(id), rating, id)
         };
