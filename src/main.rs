@@ -648,7 +648,7 @@ pub fn load_genebank() -> (Vec<Genome>, Vec<f32>) {
     files.sort();
     let (mut out, mut weight) = (Vec::new(), Vec::new());
     for f in files {
-        if let Ok(xml) = std::fs::read_to_string(&f) {
+        if let Ok(xml) = flam3::load(&f) {
             for (mut g, rating) in flam3::parse(&xml).0 {
                 g.curated = true;
                 // genebank sheep go by their Electric Sheep file name when the
@@ -670,13 +670,22 @@ pub fn load_genebank() -> (Vec<Genome>, Vec<f32>) {
 pub fn load_files(files: &[String]) -> Vec<Genome> {
     let mut out = Vec::new();
     for f in files {
-        match std::fs::read_to_string(f) {
+        match flam3::load(f) {
             Ok(xml) => {
-                let (gs, unknown) = flam3::parse(&xml);
+                let flam3::Read { flames: gs, unknown, capped, cut } = flam3::read(&xml);
                 let rated: Vec<i32> = gs.iter().map(|g| g.1).collect();
                 eprintln!("{f}: {} flames{}", gs.len(), if rated.iter().any(|&r| r != 0) { format!(", ratings {rated:?}") } else { String::new() });
                 if !unknown.is_empty() {
                     eprintln!("  ignored (unsupported here): {}", unknown.join(", "));
+                }
+                for c in capped {
+                    eprintln!("  past all bounds: only {c}");
+                }
+                for (name, n) in cut.iter().take(5) {
+                    eprintln!("  {name}: {n} xforms, only the first {} are drawn", sample::MAXX);
+                }
+                if cut.len() > 5 {
+                    eprintln!("  and {} more flames of over {} xforms", cut.len() - 5, sample::MAXX);
                 }
                 out.extend(gs.into_iter().map(|(g, _)| g));
             }
@@ -1253,15 +1262,6 @@ mod tests {
         assert!((share[0] / share[1] - 1.0).abs() < 0.05, "CPU {}, GPU {}", share[0], share[1]);
     }
 
-    #[test]
-    fn settings_are_arguments_and_only_ours() {
-        let text = "--glow 3\n--volume 40\n--load-level light\n--drift off\n--video /tmp/x.mp4\n--glow 9\nrubbish\n--levels maybe\n";
-        let args = sane_settings(text);
-        assert_eq!(args, ["--glow", "3", "--volume", "40", "--load-level", "light", "--drift", "off"]);
-        let o = parse_args(args.iter().map(|s| s.to_string()).chain(["--glow".to_string(), "1".to_string()]).collect());
-        // what is given wins over what was saved
-        assert_eq!((o.fx.glow, o.fx.drift, o.load_level), (1, false, 2));
-        // the window's size as it was left, and not over one asked for
     /// A worker slow to begin its batch, and the histograms made anew under
     /// it, again and again: the window does not wait, the worker's old
     /// histogram stays till it is out, and is freed then.
@@ -1330,6 +1330,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn settings_are_arguments_and_only_ours() {
+        let text = "--glow 3\n--volume 40\n--load-level light\n--drift off\n--video /tmp/x.mp4\n--glow 9\nrubbish\n--levels maybe\n";
+        let args = sane_settings(text);
+        assert_eq!(args, ["--glow", "3", "--volume", "40", "--load-level", "light", "--drift", "off"]);
+        let o = parse_args(args.iter().map(|s| s.to_string()).chain(["--glow".to_string(), "1".to_string()]).collect());
+        // what is given wins over what was saved
+        assert_eq!((o.fx.glow, o.fx.drift, o.load_level), (1, false, 2));
+        // the window's size as it was left, and not over one asked for
         let sized = |v: &[&str]| {
             let o = parse_args(sane_settings("--window 1000x700\n--window 9x9").into_iter().chain(v.iter().map(|s| s.to_string())).collect());
             (o.w, o.h, o.render)

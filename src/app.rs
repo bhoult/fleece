@@ -302,7 +302,7 @@ impl App {
         let saved = if headless || o.fresh {
             Vec::new()
         } else {
-            std::fs::read_to_string(crate::flock_path()).map(|x| crate::flam3::parse(&x).0).unwrap_or_default()
+            crate::flam3::load(&crate::flock_path()).map(|x| crate::flam3::parse(&x).0).unwrap_or_default()
         };
         if !saved.is_empty() {
             eprintln!("fleece: {} sheep in the flock from {}", saved.len(), crate::flock_path());

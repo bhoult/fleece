@@ -454,12 +454,9 @@ impl Genome {
                 r.below(51) as i32 - 25
             };
         }
-        // room for the symmetry xforms
+        // room for the symmetry xforms (-k takes k of them, k one less)
         let room = MAXX as i32 - self.xforms.len() as i32;
-        let need = |s: i32| if s < 0 { -s } else { s - 1 };
-        while sym.abs() > 1 && need(sym) > room {
-            sym -= sym.signum();
-        }
+        sym = sym.clamp(-room.max(1), room.max(0) + 1);
         if sym == 0 || sym == 1 {
             return;
         }
@@ -586,6 +583,26 @@ pub fn rotate_linear(a: &Affine, s: f32, c: f32) -> Affine {
         [c * a[1][0] - s * a[1][1], s * a[1][0] + c * a[1][1]],
         a[2],
     ]
+}
+
+/// The weight of the first variation there is no room for, the variations
+/// taken from the strongest down (0: there is room for all).
+fn crowded_out(vars: &[VarUse]) -> f32 {
+    if vars.len() <= NV {
+        return 0.0;
+    }
+    let mut w: Vec<f32> = vars.iter().map(|v| v.w.abs()).filter(|&w| w != 0.0).collect();
+    if w.len() <= NV {
+        return 0.0;
+    }
+    *w.select_nth_unstable_by(NV, |a, b| b.total_cmp(a)).1
+}
+
+/// A variation's weight when one of weight `least` has no room: none if it is
+/// no stronger, its own from half as strong again, so that in a morph none
+/// comes or goes at once.
+fn faded(w: f32, least: f32) -> f32 {
+    if least == 0.0 { w } else { w * ((w.abs() / least - 1.0) * 2.0).clamp(0.0, 1.0) }
 }
 
 fn flatten(x: &Xform, a: &Affine) -> XfGpu {
@@ -765,5 +782,52 @@ impl Genome {
         }
         s.push_str("</flame>\n");
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two xforms of more variations together than there is room for: over the
+    /// whole morph no variation's weight jumps, and a strong one stays whole.
+    #[test]
+    fn a_crowded_morph_has_no_jumps() {
+        let vars = |from: i32, n: i32| (from..from + n).map(|id| VarUse { id, w: if id == from + n - 1 { 1.0 } else { 0.05 + 0.02 * id as f32 }, p: [0.0; NP] }).collect();
+        let n = NV as i32 - 1;
+        let (mut a, mut b) = (Genome::empty(), Genome::empty());
+        a.xforms.push(Xform { weight: 1.0, vars: vars(0, n), ..Xform::new() });
+        b.xforms.push(Xform { weight: 1.0, vars: vars(n, n), ..Xform::new() });
+        let mut s = Box::new(Sample::default());
+        let mut last: Option<Vec<f32>> = None;
+        let steps = 2000;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            crate::interp::edge(&a, &b, 0.0, t).sample(0.0, 64, 64, &mut s);
+            let mut w = vec![0.0; 2 * n as usize];
+            for (&id, &v) in s.xf[0].vid.iter().zip(&s.xf[0].vw).filter(|v| *v.0 >= 0) {
+                w[id as usize] = v;
+            }
+            // the main variation of either side
+            if t < 0.4 {
+                assert_eq!(w[n as usize - 1], 1.0 - t, "at {t}");
+            }
+            if let Some(l) = &last {
+                for (id, (x, y)) in w.iter().zip(l).enumerate() {
+                    assert!((x - y).abs() < 0.01, "variation {id} jumps from {y} to {x} at {t}");
+                }
+            }
+            last = Some(w);
+        }
+    }
+
+    #[test]
+    fn variations_that_fit_keep_their_weights() {
+        let mut x = Xform::new();
+        x.vars = (0..NV as i32).map(|id| VarUse { id, w: 0.01 * (id + 1) as f32, p: [0.0; NP] }).collect();
+        // (one of no weight takes no room)
+        x.vars.push(VarUse { id: 90, w: 0.0, p: [0.0; NP] });
+        let f = flatten(&x, &x.c);
+        assert!((0..NV).all(|j| f.vid[j] == j as i32 && f.vw[j] == 0.01 * (j + 1) as f32));
     }
 }
