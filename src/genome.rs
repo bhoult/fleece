@@ -6,6 +6,7 @@
 use crate::rng::Rng;
 use crate::sample::{MAXX, NV, PICKN, Sample, XfGpu};
 use crate::var;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Parameters per variation (mobius has eight).
 pub const NP: usize = 8;
@@ -585,10 +586,14 @@ pub fn rotate_linear(a: &Affine, s: f32, c: f32) -> Affine {
     ]
 }
 
+/// Classic: of more than NV variations the first are taken, as before v2,
+/// however strong the others are.
+pub static FIRST_ONLY: AtomicBool = AtomicBool::new(false);
+
 /// The weight of the first variation there is no room for, the variations
 /// taken from the strongest down (0: there is room for all).
 fn crowded_out(vars: &[VarUse]) -> f32 {
-    if vars.len() <= NV {
+    if vars.len() <= NV || FIRST_ONLY.load(Ordering::Relaxed) {
         return 0.0;
     }
     let mut w: Vec<f32> = vars.iter().map(|v| v.w.abs()).filter(|&w| w != 0.0).collect();

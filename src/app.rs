@@ -8,7 +8,8 @@ use crate::render::{Renderer, Stats};
 use crate::sample::Sample;
 use crate::sdl::{self, Window};
 use crate::show::{self, Look, Show};
-use crate::{Opts, png, tone_of};
+use crate::{Opts, genome, png, tone_of};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 /// Time samples per frame (motion blur) and the shutter in Electric Sheep frames.
@@ -311,6 +312,7 @@ impl App {
         if !genebank.0.is_empty() {
             eprintln!("fleece: {} real sheep in the genebank ({})", genebank.0.len(), crate::genebank_source());
         }
+        genome::FIRST_ONLY.store(o.fx.classic(), Relaxed);
         let show = Show::new(o.seed, saved, crate::load_files(&o.load), genebank);
         {
             let mut f = show.flock.lock().unwrap();
@@ -483,6 +485,7 @@ impl App {
         let mid = self.show.samples(n, shutter, bw, bh, &self.look, &mut self.samples);
         self.build_ms += (t_build.elapsed().as_secs_f64() * 1000.0 - self.build_ms) * 0.1;
         self.r.gpu.dither = !self.fx.classic();
+        genome::FIRST_ONLY.store(self.fx.classic(), Relaxed);
         let mut tone = tone_of(&mid);
         // the music's brightness, on top of auto-levels (which leaves it out
         // of what it steers): louder is brighter, each beat a flash; the
@@ -511,7 +514,7 @@ impl App {
             .map(|d| d as f32)
             .or(self.target_q.map(|q| ((q * self.rw as f32 * self.rh as f32) / per_round).ceil().clamp(1.0, 4096.0)))
             .unwrap_or(self.dispatches);
-        self.r.in_parts = !self.paused && (fixed.is_some() || self.target_q.is_some());
+        self.r.in_parts = !self.fx.classic() && !self.paused && (fixed.is_some() || self.target_q.is_some());
         let st = self.r.step(&self.samples, tone, ppu * ppu, d, keep, false);
         if fixed.is_none() && self.target_q.is_none() {
             self.adapt();
