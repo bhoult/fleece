@@ -132,7 +132,7 @@ pub struct App {
     samples: Vec<Sample>,
     /// GPU rounds per frame (adapted to the frame time)
     dispatches: f32,
-    max_dispatches: u32,
+    max_dispatches: f32,
     /// the share of a display frame the GPU's iterations get (Z may lower it)
     budget: f32,
     /// Z: the optimizer at work, and what it last reported (and when)
@@ -321,7 +321,7 @@ impl App {
             show,
             samples: Vec::new(),
             dispatches: 2.0,
-            max_dispatches: 256,
+            max_dispatches: 256.0,
             budget: LOADS[0].1,
             opt: None,
             opt_note: None,
@@ -468,8 +468,9 @@ impl App {
         }
         let per_round = gpu::WALKERS as f32 * gpu::ITERS as f32;
         let d = fixed
-            .or(self.target_q.map(|q| ((q * self.rw as f32 * self.rh as f32) / per_round).ceil().clamp(1.0, 4096.0) as u32))
-            .unwrap_or(self.dispatches.round().max(1.0) as u32);
+            .map(|d| d as f32)
+            .or(self.target_q.map(|q| ((q * self.rw as f32 * self.rh as f32) / per_round).ceil().clamp(1.0, 4096.0)))
+            .unwrap_or(self.dispatches);
         let st = self.r.step(&self.samples, tone, ppu * ppu, d, self.paused, false);
         if fixed.is_none() && self.target_q.is_none() {
             self.adapt();
@@ -571,17 +572,12 @@ impl App {
     }
 
     /// Keeps the GPU's work on a frame at `budget` of the display's frame
-    /// time: the iterations get what the frame's other passes leave (one
-    /// round at the least).
+    /// time: the iterations get what the frame's other passes leave (a
+    /// quarter of a round at the least).
     fn adapt(&mut self) {
         let Some(per) = self.r.gpu.round_ms.median().filter(|&ms| ms > 0.0) else { return };
         let rest = self.r.gpu.rest_ms.median().unwrap_or(1.5);
-        let target = (self.period * 1000.0) as f32 * self.budget - rest;
-        let want = (target / per).clamp(1.0, self.max_dispatches as f32);
-        // the measurements are a few frames old: up a third of the way, down
-        // (a frame about to be missed) faster
-        let k = if want < self.dispatches { 0.7 } else { 0.33 };
-        self.dispatches += (want - self.dispatches) * k;
+        self.dispatches = gpu::next_rounds(self.dispatches, per, rest, (self.period * 1000.0) as f32 * self.budget, self.max_dispatches);
     }
 
     pub fn present(&mut self) {
@@ -1969,7 +1965,7 @@ pub fn headless(o: &Opts) {
         if let Some(s) = st {
             if f % 10 == 0 || f + 1 == o.frames {
                 println!(
-                    "frame {f:4}: gpu {:5.0} M ({:4.1} ms, {:3.0} rounds) cpu {:4.0} M  quality {:4.0}  build {:.1} ms  {}",
+                    "frame {f:4}: gpu {:5.0} M ({:4.1} ms, {:5.2} rounds) cpu {:4.0} M  quality {:4.0}  build {:.1} ms  {}",
                     s.gpu_iters as f64 / 1e6,
                     s.gpu_ms,
                     app.dispatches,

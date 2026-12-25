@@ -772,7 +772,7 @@ fn shot(o: &Opts) {
     let mut first = true;
     let (mut gi, mut ci) = (0u64, 0u64);
     loop {
-        if let Some(st) = r.step(&s, tone, ppu * ppu, 8, true, first) {
+        if let Some(st) = r.step(&s, tone, ppu * ppu, 8.0, true, first) {
             gi += st.gpu_iters;
             ci += st.cpu_iters;
         }
@@ -887,7 +887,7 @@ fn varcheck(o: &Opts) {
             r.use_cpu = side == 0;
             let mut first = true;
             for _ in 0..if side == 0 { 40 } else { 2 } {
-                r.step(&s, tone, ppu * ppu, 2, true, first);
+                r.step(&s, tone, ppu * ppu, 2.0, true, first);
                 first = false;
                 r.gpu.finish();
             }
@@ -1007,12 +1007,12 @@ fn bench(o: &Opts) {
             } else {
                 r.gpu.use_variations(&ids, true);
             }
-            r.step(&s, tone, ppu * ppu, 4, false, true);
+            r.step(&s, tone, ppu * ppu, 4.0, false, true);
             r.gpu.finish();
             // the best of several runs: the GPU is shared, interference only slows
             for _ in 0..o.repeat.max(1) {
                 let t = std::time::Instant::now();
-                r.step(&s, tone, ppu * ppu, 24, false, false);
+                r.step(&s, tone, ppu * ppu, 24.0, false, false);
                 r.gpu.finish();
                 *rate = f64::max(*rate, 24.0 * gpu::WALKERS as f64 * gpu::ITERS as f64 / t.elapsed().as_secs_f64());
             }
@@ -1025,7 +1025,7 @@ fn bench(o: &Opts) {
         r.use_cpu = r.workers() > 0;
         let mut cs = 0.0;
         if r.use_cpu {
-            r.step(&s, tone, ppu * ppu, 0, false, true);
+            r.step(&s, tone, ppu * ppu, 0.0, false, true);
             let t = std::time::Instant::now();
             std::thread::sleep(std::time::Duration::from_secs(2));
             let st = r.finish(false).unwrap();
@@ -1216,6 +1216,38 @@ fn tastefit(o: &Opts) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The CPU alone lights the picture, and its hits arrive in acc.
+    #[test]
+    #[ignore = "needs a GPU: cargo test --release --bin fleece the_cpu_alone -- --ignored"]
+    fn the_cpu_alone_lights_the_picture() {
+        let (w, h) = (320u32, 180u32);
+        let (_win, gpu) = open_gl(w, h, true);
+        let mut r = Renderer::new(gpu, 2);
+        r.pool.as_ref().unwrap().patience.store(5_000_000, std::sync::atomic::Ordering::Relaxed);
+        let mut g = Genome::random(7);
+        breed::frame(&mut g, &mut rng::Rng::new(7));
+        let mut s = vec![Sample::default()];
+        g.sample(0.3, w, h, &mut s[0]);
+        r.gpu.use_variations(&sample::variation_ids(&s), true);
+        let ppu = g.scale * w as f32;
+        let mut share = [0.0; 2];
+        for side in 0..2 {
+            (r.use_gpu, r.use_cpu) = (side == 1, side == 0);
+            // (enough frames that the GPU's first steps, counted but not drawn, do not matter)
+            for f in 0..20 {
+                r.step(&s, tone_of(&g), ppu * ppu, 1.0, true, f == 0);
+                r.gpu.finish();
+            }
+            r.finish(true);
+            let hits: f64 = r.gpu.read_acc().iter().skip(3).step_by(4).map(|&v| v as f64).sum();
+            share[side] = hits / r.total_iters().max(1.0);
+            let lit = r.gpu.read_rgb().iter().filter(|&&v| v > 16).count();
+            assert!(lit > 1000, "side {side}: {lit} values lit, {hits} hits of {} iterations", r.total_iters());
+        }
+        // the same share of the points lands on screen from either
+        assert!((share[0] / share[1] - 1.0).abs() < 0.05, "CPU {}, GPU {}", share[0], share[1]);
+    }
 
     #[test]
     fn settings_are_arguments_and_only_ours() {

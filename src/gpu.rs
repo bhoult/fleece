@@ -71,6 +71,18 @@ impl Recent {
     }
 }
 
+/// The least of a round a frame gets: past that the picture is all grain.
+pub const LEAST_ROUND: f32 = 0.25;
+
+/// The rounds of iterate for the next frame, `now` being the last one's: what
+/// `budget` ms leave beside the other passes' `rest`, at `per` ms a round.
+/// The measurements are a few frames old: up a third of the way, down (a
+/// frame about to be missed) faster.
+pub fn next_rounds(now: f32, per: f32, rest: f32, budget: f32, most: f32) -> f32 {
+    let want = ((budget - rest) / per).clamp(LEAST_ROUND, most);
+    now + (want - now) * if want < now { 0.7 } else { 0.33 }
+}
+
 /// What finish.comp counted in a frame: lit pixels' luma in 64 bins, and
 /// how many pixels were lit and saturated, of `pixels`.
 #[derive(Clone, Debug)]
@@ -260,9 +272,9 @@ pub struct Gpu {
     vao: GLuint,
     queries: [[GLuint; 2]; QUERY_RING],
     query_frame: usize,
-    /// GPU milliseconds of the last measured iterate batch, and its dispatch count
-    pub last_ms: Option<(f32, u32)>,
-    query_dispatches: [u32; QUERY_RING],
+    /// GPU milliseconds of the last measured iterate batch, and its rounds
+    pub last_ms: Option<(f32, f32)>,
+    query_rounds: [f32; QUERY_RING],
     /// the other passes' timestamps, and which of them each frame made
     stamps: [[GLuint; STAMPS]; QUERY_RING],
     stamped: [u32; QUERY_RING],
@@ -396,7 +408,7 @@ impl Gpu {
             queries: [[0; 2]; QUERY_RING],
             query_frame: 0,
             last_ms: None,
-            query_dispatches: [0; QUERY_RING],
+            query_rounds: [0.0; QUERY_RING],
             stamps: [[0; STAMPS]; QUERY_RING],
             stamped: [0; QUERY_RING],
             stamp_frame: 0,
@@ -652,7 +664,7 @@ impl Gpu {
         self.has_frame = false;
         // the passes' times were another size's
         self.stamped = [0; QUERY_RING];
-        self.query_dispatches = [0; QUERY_RING];
+        self.query_rounds = [0.0; QUERY_RING];
         (self.rest_ms, self.round_ms) = Default::default();
         self.clear_hist();
         Ok(())
@@ -732,22 +744,24 @@ impl Gpu {
         };
     }
 
-    /// `dispatches` rounds of the chaos game: WALKERS x ITERS iterations each.
-    pub fn iterate(&mut self, dispatches: u32) {
+    /// `rounds` of the chaos game: WALKERS x ITERS iterations each, the last
+    /// one cut short for a part of one. Returns the iterations.
+    pub fn iterate(&mut self, rounds: f32) -> u64 {
+        let iters = (rounds * ITERS as f32).round() as u32;
         let gl = &self.gl;
         let q = self.query_frame % QUERY_RING;
         unsafe {
             gl.glQueryCounter(self.queries[q][0], GL_TIMESTAMP);
             let p = self.cur;
             gl.glUseProgram(p.prog);
-            gl.glProgramUniform1i(p.prog, p.iters, ITERS as i32);
             gl.glProgramUniform1i(p.prog, p.nsamples, self.nsamples as i32);
             gl.glProgramUniform2i(p.prog, p.size, self.bw as i32, self.bh as i32);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, self.samples);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, self.walk);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, self.aux);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, self.hist);
-            for _ in 0..dispatches {
+            for done in (0..iters).step_by(ITERS as usize) {
+                gl.glProgramUniform1i(p.prog, p.iters, (iters - done).min(ITERS) as i32);
                 gl.glProgramUniform1i(p.prog, p.sample0, self.sample_cursor as i32);
                 self.sample_cursor = self.sample_cursor.wrapping_add(7);
                 gl.glDispatchCompute(WALKERS / GROUP, 1, 1);
@@ -755,24 +769,25 @@ impl Gpu {
             }
             gl.glQueryCounter(self.queries[q][1], GL_TIMESTAMP);
         }
-        self.query_dispatches[q] = dispatches;
+        self.query_rounds[q] = iters as f32 / ITERS as f32;
         self.query_frame += 1;
         // the oldest query in the ring is (almost always) ready by now
         if self.query_frame >= QUERY_RING {
             let old = self.query_frame % QUERY_RING;
             let mut ready = 0;
             unsafe { gl.glGetQueryObjectiv(self.queries[old][1], GL_QUERY_RESULT_AVAILABLE, &mut ready) };
-            if ready != 0 && self.query_dispatches[old] > 0 {
+            if ready != 0 && self.query_rounds[old] > 0.0 {
                 let (mut t0, mut t1) = (0u64, 0u64);
                 unsafe {
                     gl.glGetQueryObjectui64v(self.queries[old][0], GL_QUERY_RESULT, &mut t0);
                     gl.glGetQueryObjectui64v(self.queries[old][1], GL_QUERY_RESULT, &mut t1);
                 }
-                let (ms, d) = (t1.saturating_sub(t0) as f32 * 1e-6, self.query_dispatches[old]);
+                let (ms, d) = (t1.saturating_sub(t0) as f32 * 1e-6, self.query_rounds[old]);
                 self.last_ms = Some((ms, d));
-                self.round_ms.add(ms / d as f32);
+                self.round_ms.add(ms / d);
             }
         }
+        iters as u64 * WALKERS as u64
     }
 
     /// Marks this point of the frame's passes on the GPU's clock.
@@ -1194,4 +1209,46 @@ pub fn spatial_filter(os: u32, radius: f32) -> (usize, [f32; 32]) {
         *v = (*v as f64 / sum) as f32;
     }
     (width, k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame loop against a pretend GPU: a round costs `cost(frame)` ms, a
+    /// batch 0.05 ms more, and now and then another program takes its time.
+    /// Times come three frames late, as from the query ring. Returns each
+    /// frame's (rounds, ms of iterate and `rest`).
+    fn run(frames: usize, budget: f32, rest: f32, cost: impl Fn(usize) -> f32) -> Vec<(f32, f32)> {
+        let (mut per, mut others) = (Recent::default(), Recent::default());
+        let (mut now, mut out, mut late) = (2.0, Vec::new(), std::collections::VecDeque::new());
+        for f in 0..frames {
+            let ms = 0.05 + cost(f) * now;
+            out.push((now, ms + rest));
+            late.push_back((ms * if f % 7 == 3 { 2.5 } else { 1.0 } / now, rest));
+            if late.len() > 3 {
+                let (p, r) = late.pop_front().unwrap();
+                per.add(p);
+                others.add(r);
+                now = next_rounds(now, per.median().unwrap(), others.median().unwrap(), budget, 256.0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_budget_settles_and_recovers_after_a_heavy_sheep() {
+        for (budget, rest) in [(14.2, 1.5), (7.0, 1.5), (2.7, 1.5), (5.9, 1.0)] {
+            // a sheep six times as heavy from frame 100 to 200
+            let v = run(300, budget, rest, |f| if (100..200).contains(&f) { 3.0 } else { 0.5 });
+            for (from, to) in [(25, 100), (112, 200), (225, 300)] {
+                for (f, x) in v[from..to].iter().enumerate() {
+                    assert!((x.1 - budget).abs() < 0.03 * budget, "budget {budget}: {:.2} ms at frame {}", x.1, from + f);
+                }
+            }
+        }
+        // no room at all: the least work, not none
+        let v = run(60, 1.0, 1.5, |_| 0.5);
+        assert!((v[59].0 - LEAST_ROUND).abs() < 1e-3);
+    }
 }

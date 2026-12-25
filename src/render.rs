@@ -5,7 +5,7 @@
 //! the GPU starts on the new one. The picture is one frame behind.
 
 use crate::cpu::{self, Job, Pool};
-use crate::gpu::{Gpu, ITERS, Tone, WALKERS};
+use crate::gpu::{Gpu, Tone};
 use crate::sample::Sample;
 use std::time::Instant;
 
@@ -84,10 +84,11 @@ impl Renderer {
     }
 
     /// Starts frame n+1 on `samples` and finishes frame n into the output
-    /// texture: `keep` adds frame n to what is already there (a still that
-    /// refines). `reset` scatters every walker (a cut, not a morph).
+    /// texture: `rounds` of iterate on the GPU, and `keep` adds frame n to what
+    /// is already there (a still that refines). `reset` scatters every walker
+    /// (a cut, not a morph).
     /// Returns the finished frame's stats, if there was one.
-    pub fn step(&mut self, samples: &[Sample], tone: Tone, ppu2: f32, dispatches: u32, keep: bool, reset: bool) -> Option<Stats> {
+    pub fn step(&mut self, samples: &[Sample], tone: Tone, ppu2: f32, rounds: f32, keep: bool, reset: bool) -> Option<Stats> {
         self.epoch += 1;
         // 1. the workers move to the new samples and the other histogram
         let mut ready = None;
@@ -131,14 +132,11 @@ impl Renderer {
             self.gpu.reset_walkers(self.epoch as u32 ^ 0x5eed_1234);
         }
         self.gpu.upload(samples);
-        let d = if self.use_gpu { dispatches } else { 0 };
-        if d > 0 {
-            self.gpu.iterate(d);
-        }
+        let gpu_iters = if self.use_gpu && rounds > 0.0 { self.gpu.iterate(rounds) } else { 0 };
         self.pending = Some(Pending {
             tone,
             ppu2,
-            gpu_iters: d as u64 * WALKERS as u64 * ITERS as u64,
+            gpu_iters,
             started: Instant::now(),
             reset,
         });
