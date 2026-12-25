@@ -611,9 +611,10 @@ fn flatten(x: &Xform, a: &Affine) -> XfGpu {
     o.post = [p[0][0], p[0][1], p[1][0], p[1][1], p[2][0], p[2][1], x.opacity, if x.has_post() { 1.0 } else { 0.0 }];
     o.vid = [-1; NV];
     let mut n = 0;
-    for (j, v) in x.vars.iter().filter(|v| v.w != 0.0).take(NV).enumerate() {
+    let least = crowded_out(&x.vars);
+    for (j, (v, w)) in x.vars.iter().map(|v| (v, faded(v.w, least))).filter(|v| v.1 != 0.0).take(NV).enumerate() {
         o.vid[j] = v.id;
-        o.vw[j] = v.w;
+        o.vw[j] = w;
         o.vp[j] = var::gpu_params(v.id, v.p);
         n = j + 1;
     }

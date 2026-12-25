@@ -5,15 +5,16 @@
 
 /// Xforms per flame, not counting the final one.
 pub const MAXX: usize = 16;
-/// Variations per xform (a random xform has at most four; a blend of two
-/// xforms can have up to eight).
-pub const NV: usize = 8;
+/// Variations per xform (a random xform has at most five, a blend of two
+/// real sheep's now and then more than twice that; of more than this the
+/// weakest are left out, genome::flatten).
+pub const NV: usize = 16;
 /// Entries per xform-choice table (flam3's CHOOSE_XFORM_GRAIN is 16384).
 pub const PICKN: usize = 1024;
 /// Time samples per frame (motion blur).
 pub const MAX_SAMPLES: usize = 64;
 
-/// One xform (std430 `Xf`, 384 bytes).
+/// One xform (std430 `Xf`, 704 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct XfGpu {
@@ -63,7 +64,7 @@ impl Default for Sample {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<XfGpu>() == 384);
+const _: () = assert!(core::mem::size_of::<XfGpu>() == 704);
 const _: () = assert!(core::mem::size_of::<Sample>().is_multiple_of(16));
 
 impl Sample {
