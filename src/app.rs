@@ -326,7 +326,6 @@ impl App {
         if !genebank.0.is_empty() {
             eprintln!("fleece: {} real sheep in the genebank ({})", genebank.0.len(), crate::genebank_source());
         }
-        genome::CLASSIC.store(o.classic || o.fx.classic(), Relaxed);
         let show = Show::new(o.seed, saved, crate::load_files(&o.load), genebank);
         {
             let mut f = show.flock.lock().unwrap();
@@ -453,6 +452,18 @@ impl App {
     /// CPU on it, finish (tone-map) the previous one. Fixed `dispatches`
     /// overrides the adaptive budget (video).
     pub fn frame(&mut self, dt: f64, fixed: Option<u32>) -> Option<Stats> {
+        // into classic or out of it, by V or the last effect: its picture has
+        // the server's size (what the optimizer was trying first undone)
+        let classic = self.classic();
+        if genome::CLASSIC.swap(classic, Relaxed) != classic && !self.headless {
+            let optimizing = self.settle();
+            if self.auto_size {
+                self.fit();
+            }
+            if optimizing {
+                self.optimize();
+            }
+        }
         let heard = self.audio_levels();
         // the form of fleece's own music colours what is heard (accents 0 and
         // 1 without it); a paused picture holds still while it refines
@@ -516,7 +527,6 @@ impl App {
         let look = [f.tilt, f.audio, f.drift as u8, f.hue as u8, f.wobble as u8, self.blur as u8, self.in_classic as u8];
         self.start_over = self.paused && look != self.drawn_look;
         self.drawn_look = look;
-        genome::CLASSIC.store(self.classic(), Relaxed);
         let n = if self.blur { BLUR_SAMPLES } else { 1 };
         let shutter = SHUTTER_FRAMES / show::ES_FPS;
         let t_build = Instant::now();
@@ -821,6 +831,12 @@ impl App {
         let step = if self.headless { 1.0 } else { (now - self.faded_at).as_secs_f32() / FADE };
         self.faded_at = now;
         let up = self.hud && (self.pinned || self.paused || now < self.ui_until || self.over_controls());
+        // (what was under the mouse may be put away, or another in its place)
+        if let Some(p) = self.mouse {
+            let over = self.button_at(p);
+            self.hud_dirty |= over != self.hover;
+            self.hover = over;
+        }
         let mut want = [false; CARDS];
         want[TITLE] = up || (self.hud && now < self.title_until);
         want[STATS] = up && self.more && self.pick.is_none();
@@ -1621,7 +1637,7 @@ impl App {
         let next = |v: u8, n: u8| (v + 1) % n;
         self.hud_dirty = true;
         // settings chosen by hand, or a recording begun: not in the middle of a trial
-        if "e124xcgr".contains(c) && self.settle() && c == 'r' {
+        if "0e124xcgr".contains(c) && self.settle() && c == 'r' {
             self.auto_optimize = Some(Instant::now() + Duration::from_secs(1));
         }
         // the first launch's line has done its work
@@ -1680,9 +1696,6 @@ impl App {
                     self.in_classic = true;
                     self.fx_saved = self.fx;
                     self.fx = Fx::CLASSIC;
-                }
-                if self.auto_size {
-                    self.fit();
                 }
                 // classic breeds from flam3's variations alone
                 self.show.flock.lock().unwrap().new_variations = !self.fx.classic();

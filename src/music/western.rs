@@ -945,7 +945,8 @@ impl Song {
             }
             return;
         }
-        if self.sec_bar % 2 == 0 || c[0] != self.chord(self.sec_bar * 2 - 1) {
+        if self.sec_bar % 2 == 0 || c[0] != self.chord(self.sec_bar * 2 - 2) {
+            // (in an odd bar: unless the last one's is held over it)
             let v = self.voicing(c[0], lo, lo + 16, &self.keys_v, false);
             // over the next bar too when its chord is this one's
             let bars = if last || self.chord(self.sec_bar * 2 + 2) != c[0] { 1.0 } else { 2.0 };

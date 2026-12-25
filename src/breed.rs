@@ -604,6 +604,13 @@ impl Sheep {
     }
 }
 
+/// v1's flock file did not say how to render; the server rendered all at 4x, filter 1.
+pub fn old_render(g: &mut Genome) {
+    if g.supersample == 1 && g.filter == 0.5 {
+        server_render(g);
+    }
+}
+
 /// The Electric Sheep server's render settings, which its sheep carry:
 /// supersample 4 and a spatial filter of radius 1.
 pub fn server_render(g: &mut Genome) {
@@ -810,14 +817,23 @@ impl Flock {
     }
 
     /// A flame from a file joins, unless it is in the flock already or only
-    /// liked sheep could make room for it (liking it brings it in).
-    pub fn join(&mut self, s: Sheep) {
-        let xml = |g: &Genome| g.to_flam3(1280, 720);
+    /// liked sheep could make room for it (liking it brings it in). Returns
+    /// the sheep to show: the flock's own if it has it, so that votes find it.
+    pub fn join(&mut self, s: Sheep) -> Sheep {
+        // (as the flock file is read)
+        let xml = |g: &Genome| {
+            let mut g = g.clone();
+            old_render(&mut g);
+            g.to_flam3(1280, 720)
+        };
         let new = xml(&s.genome);
-        let room = self.sheep.len() < FLOCK_MAX || self.sheep.iter().any(|x| x.rating < 1);
-        if room && !self.sheep.iter().any(|x| xml(&x.genome) == new) {
-            self.add(s);
+        if let Some(x) = self.sheep.iter().find(|x| xml(&x.genome) == new) {
+            return x.clone();
         }
+        if self.sheep.len() < FLOCK_MAX || self.sheep.iter().any(|x| x.rating < 1) {
+            self.add(s.clone());
+        }
+        s
     }
 
     /// The flock as (genome, rating) for the flock file.
@@ -843,7 +859,6 @@ impl Flock {
         }
     }
 }
-
 
 #[cfg(test)]
 mod flock_tests {
@@ -882,8 +897,13 @@ mod flock_tests {
         f.sheep.truncate(3);
         let l = sheep(&mut f, 1);
         f.join(l.clone());
-        f.join(l);
-        assert_eq!(f.sheep.len(), 4);
+        // (loaded again it is the flock's own, which a vote finds)
+        let again = Sheep::new(l.genome.clone(), 1, f.next_id());
+        let mut own = f.join(again);
+        assert_eq!((f.sheep.len(), own.id), (4, l.id));
+        own.rating -= 2;
+        f.vote(&own, -2);
+        assert_eq!(f.sheep.len(), 3);
     }
 }
 

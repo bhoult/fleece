@@ -1378,6 +1378,7 @@ fn main() {
     }
     let o = parse();
     samples::configure(o.samples.clone(), o.no_samples);
+    genome::CLASSIC.store(o.classic || o.fx.classic(), std::sync::atomic::Ordering::Relaxed);
     match o.mode {
         Mode::Shot => shot(&o),
         Mode::VarCheck => varcheck(&o),

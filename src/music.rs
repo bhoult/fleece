@@ -16808,11 +16808,12 @@ mod tests {
             .map(|&id| (1..=3).map(|s| notes_hash(id, s, 600.0, false)).fold(notes_hash(id, 4, 75.0, true), |a, h| a.rotate_left(7) ^ h))
             .collect();
         let want: &[u64] = &[
-            // from round three's composer (0e98cf5)
+            // from round three's composer (0e98cf5), but for round four's
+            // western choir (11) and classical and orchestral bass (12, 13)
             0x2a41c970b4fa978a, 0x3fb62f4c1a2bd859, 0x74dad5900d9481dc, 0x425ead487d565dbc,
             0xbad917658e878f6e, 0xeef62db03156c6f2, 0x6a0542266c856c92, 0xa3960ea2fe5aa336,
-            0x496fb5eaa6e07e50, 0x5cdfa01ebbb2c677, 0x05fb6b4062b13a83, 0x0ba55c1406488c8d,
-            0x9f224ec890f30137, 0x6c35a65ebffbf509, 0x1a1fce9542a04dc7, 0x6e232161fc49545d,
+            0x496fb5eaa6e07e50, 0x5cdfa01ebbb2c677, 0x05fb6b4062b13a83, 0xee509ca5c490398b,
+            0x42546b8e3f6adb18, 0xff38ea159c8ed908, 0x1a1fce9542a04dc7, 0x6e232161fc49545d,
             0x4627871e8c70ec25, 0x193e6294312a3d67, 0x26a6dfc1898dfb40, 0x3f8b68b93819749c,
             0x3cf999591c0d3d0a, 0x42534ff50e8cc346, 0x400f8ccc740edca3, 0x76137ecc162dc373,
             0x5072d0ae18b0eb50, 0x9b53ed047f3d0f9d, 0x0fba4b39da1b140f, 0x86fcd0ef60eb8f7e,
@@ -16820,8 +16821,33 @@ mod tests {
             0x94e8a7f0477032d3, 0x2cf298df2057ff21,
         ];
         assert_eq!(got.len(), want.len());
-        for (k, &id) in ids.iter().enumerate() {
-            assert_eq!(got[k], want[k], "{}'s notes changed: now {:#018x}", name(id), got[k]);
+        let changed: Vec<String> = (0..ids.len()).filter(|&k| got[k] != want[k]).map(|k| format!("{} ({k}): now {:#018x}", name(ids[k]), got[k])).collect();
+        assert!(changed.is_empty(), "notes changed: {changed:#?}");
+    }
+
+    /// How long the device's callback, which has 85 ms, may be kept by a new
+    /// piece (made there when the genre or the song changes) and by a bar.
+    #[test]
+    #[ignore = "a timing: cargo test --release --bin fleece making_a_piece -- --ignored --nocapture"]
+    fn making_a_piece() {
+        let (mut make, mut bar) = (Vec::new(), Vec::new());
+        for id in (0..IDS).filter(|&id| canon(id) == id) {
+            let t = Instant::now();
+            let mut e = Engine::new(id, 7);
+            make.push((t.elapsed().as_secs_f64() * 1e3, id));
+            let mut ev = Vec::with_capacity(1024);
+            for _ in 0..24 {
+                let t = Instant::now();
+                let len = e.song.bar(&mut e.syn, e.pos, &mut ev);
+                bar.push((t.elapsed().as_secs_f64() * 1e3, id));
+                e.pos += len;
+                ev.clear();
+            }
+        }
+        for (what, v) in [("a piece", &mut make), ("a bar", &mut bar)] {
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let worst: Vec<String> = v.iter().rev().take(4).map(|x| format!("{:.2} {}", x.0, name(x.1))).collect();
+            println!("{what}: median {:.3} ms, worst {worst:?} of {}", v[v.len() / 2].0, v.len());
         }
     }
 
@@ -17773,7 +17799,7 @@ mod sample_tests {
         assert!(p.ks > 0.0);
         let mut v = VOICE;
         v.start(&p, 57.0, 0.8, (2.0 * SR) as i64, false, 1, None, 0);
-        let mut render = |v: &mut Voice, secs: f32| {
+        let render = |v: &mut Voice, secs: f32| {
             let mut out = vec![[0.0f32; 2]; (secs * SR) as usize];
             out.chunks_mut(BLOCK).for_each(|c| v.render(1.0, c, None));
             out

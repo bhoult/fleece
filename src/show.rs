@@ -119,10 +119,7 @@ impl Show {
         let mut flock = Flock::new(seed);
         (flock.genebank, flock.bank_weight) = genebank;
         for (mut g, rating) in saved {
-            // v1's flock file did not say how to render; the server rendered all at 4x, filter 1
-            if g.supersample == 1 && g.filter == 0.5 {
-                crate::breed::server_render(&mut g);
-            }
+            crate::breed::old_render(&mut g);
             let id = flock.next_id();
             flock.add(Sheep::new(g, rating, id));
         }
@@ -130,9 +127,7 @@ impl Show {
             .into_iter()
             .map(|g| {
                 let id = flock.next_id();
-                let s = Sheep::new(g, 1, id);
-                flock.join(s.clone());
-                s
+                flock.join(Sheep::new(g, 1, id))
             })
             .collect();
         let first = match queued.pop_front() {
