@@ -934,8 +934,10 @@ impl Song {
         }
         if self.sec_bar % 2 == 0 || c[0] != self.chord(self.sec_bar * 2 - 1) {
             let v = self.voicing(c[0], lo, lo + 16, &self.keys_v, false);
+            // over the next bar too when its chord is this one's
+            let bars = if last || self.chord(self.sec_bar * 2 + 2) != c[0] { 1.0 } else { 2.0 };
             for &q in &v {
-                b.note(0.0, 0.0, CH_DRONE, q, 0.4 + 0.3 * e, 2.0 * bs as f32 - 1.0, false);
+                b.note(0.0, 0.0, CH_DRONE, q, 0.4 + 0.3 * e, bars * bs as f32 - 1.0, false);
             }
             self.keys_v = v;
         }
